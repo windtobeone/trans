@@ -166,12 +166,14 @@ PRAGMA busy_timeout = 5000;
 | `PATCH /api/folders/{id}` | `super_admin` | 修改目录名、描述或切换 `public`/`private` |
 | `DELETE /api/folders/{id}` | `super_admin` | 删除空目录（或带 `?force=true` 级联删除目录及其所有文件与物理文件） |
 
-### 5.4 文件查询、下载与删除（`/api/files`）
+### 5.4 文件查询、下载、整理与删除（`/api/files`）
 | 方法与路径 | 权限 | 说明 |
 | :--- | :--- | :--- |
 | `GET /api/files` | 公开（SQL 层严格权限过滤） | 查询参数：`folder_id`（可选，不传则查全部可见目录）、`q`（文件名模糊匹配）、`start_time` / `end_time`（Unix 秒）、`sort_by`（`created_at` \| `size_bytes` \| `original_name`）、`order`（`desc` \| `asc`）、`page`（默认 1）、`page_size`（默认 20，最大 100） |
 | `GET /api/files/{id}/download` | 对应目录 `can_download` | 支持 HTTP `Range` / `206 Partial Content`；响应头固定 `Content-Disposition: attachment` 与 `X-Content-Type-Options: nosniff` |
 | `POST /api/files/batch-download` | 对应所有文件 `can_download` | 请求 `{file_ids: string[]}`（或表单提交以支持浏览器原生保存），流式打包未压缩 ZIP 输出 |
+| `PATCH /api/files/{id}` | 源目录 `can_delete`（移动还需目标目录 `can_upload`） | 重命名或移动单个文件 `{original_name?, folder_id?}`；仅更新数据库元数据与 MIME 类型，物理 UUID 文件零拷贝；返回更新后的文件详情 |
+| `POST /api/files/batch-move` | 所有源文件 `can_delete` + 目标目录 `can_upload` | 请求 `{file_ids: string[], target_folder_id: number}`，事务校验权限后批量跨目录移动 |
 | `DELETE /api/files/{id}` | 对应目录 `can_delete`（或 `super_admin`） | 删除数据库记录并移除物理文件 |
 | `POST /api/files/batch-delete` | 对应所有文件 `can_delete`（或 `super_admin`） | 请求 `{file_ids: string[]}`，事务校验权限后批量删除 |
 
@@ -214,7 +216,7 @@ PRAGMA busy_timeout = 5000;
 - **核心交互要求**：
   - 所有数字列（文件大小、速率、分片数、时间戳）启用 `font-variant-numeric: tabular-nums`。
   - 时间筛选区采用 `VaButtonToggle`（`全部` / `今天` / `近 7 天` / `近 30 天` / `自定义`）。
-  - **网盘式极简文件列表、悬浮操作与右键菜单**：`FileWorkspace` 采用极简列结构（`[复选框] | 文件名（含悬浮快捷操作与校验微标） | 大小 | 类型（全部文件视图下含目录标签） | 上传时间`），消除宽表格横向溢出；支持列头点击排序（文件名、大小、上传时间）及表头选中态提示（`已选中 N 个文件`）；悬停或选中行时在 `文件名` 列右侧浮现轻量操作图标（`下载`、`删除`、`··· 更多`，移动端保留可见入口），同时支持在文件行上右键弹出上下文菜单（`下载`、`详细信息`、`复制文件名`、`复制 SHA-256`、`删除`，多选态下提供批量下载/删除快捷项，上传任务行提供暂停/继续/续传/取消），通过「详细信息」弹窗展示完整 `SHA-256`（支持一键复制）、安全校验等级、上传者、所属目录与 MIME 类型。
+  - **网盘式极简文件列表、悬浮操作与右键菜单**：`FileWorkspace` 采用极简列结构（`[复选框] | 文件名（含悬浮快捷操作与校验微标） | 大小 | 类型（全部文件视图下含目录标签） | 上传时间`），消除宽表格横向溢出；支持列头点击排序（文件名、大小、上传时间）及表头选中态提示（`已选中 N 个文件`）；悬停或选中行时在 `文件名` 列右侧浮现轻量操作图标（`下载`、`删除`、`··· 更多`，移动端保留可见入口），同时支持在文件行上右键弹出上下文菜单（`下载`、`移动到`、`重命名`、`详细信息`、`复制文件名`、`复制 SHA-256`、`删除`，多选态下提供批量下载/移动/删除快捷项，上传任务行提供暂停/继续/续传/取消），通过「详细信息」弹窗展示完整 `SHA-256`（支持一键复制）、安全校验等级、上传者、所属目录与 MIME 类型。
   - **工作区拖拽与行内上传进度**：拥有上传权限的目录开启全工作区 Drag & Drop 覆盖层提示；上传状态由全局常驻 `useUploadManager` 托管，在 `FileWorkspace` 文件列表顶部以置顶行内嵌展示上传进度（`大小` 列显示 `已传 / 总大小`，行内呈现速率、剩余时间、进度条、百分比与暂停/续传/取消操作；断点续传静默衔接，不弹出冗余提示并隐藏底层分片计数），完结后原地无缝切换为正式文件行；`TopNavbar` 同步提供极简全局传输状态胶囊，点击可一键跳转至对应上传目录。
 
 ---
