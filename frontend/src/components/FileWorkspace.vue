@@ -175,18 +175,24 @@
     <!-- File List Card -->
     <va-card class="trans-card" style="padding: 10px 16px 16px; flex: 1;">
       <va-data-table
-        v-model="selectedFiles"
-        :items="files"
+        v-model="tableSelection"
+        :items="tableItems"
         :columns="columns"
         :loading="loading"
+        :row-bind="rowBind"
         selectable
         select-mode="multiple"
-        item-key="id"
+        items-track-by="id"
         no-data-html="<div style='padding:36px;color:var(--trans-text-secondary);'>暂无符合条件的文件</div>"
       >
         <template #cell(original_name)="{ rowData }">
           <div style="display: flex; align-items: center; gap: 8px; max-width: 360px;">
-            <FileArchive v-if="isArchive(rowData.original_name)" :size="16" style="color: var(--trans-warning); flex-shrink: 0;" />
+            <UploadCloud
+              v-if="rowData.row_kind === 'upload'"
+              :size="16"
+              style="color: var(--trans-primary); flex-shrink: 0;"
+            />
+            <FileArchive v-else-if="isArchive(rowData.original_name)" :size="16" style="color: var(--trans-warning); flex-shrink: 0;" />
             <FileText v-else :size="16" style="color: var(--trans-primary); flex-shrink: 0;" />
             <span
               style="font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;"
@@ -204,11 +210,59 @@
         </template>
 
         <template #cell(size_bytes)="{ rowData }">
-          <span class="tabular-nums">{{ formatBytes(rowData.size_bytes) }}</span>
+          <span v-if="rowData.row_kind === 'upload'" class="tabular-nums" style="white-space: nowrap;">
+            {{ formatBytes(rowData.uploaded_bytes) }} / {{ formatBytes(rowData.size_bytes) }}
+          </span>
+          <span v-else class="tabular-nums">{{ formatBytes(rowData.size_bytes) }}</span>
         </template>
 
         <template #cell(integrity_status)="{ rowData }">
+          <div v-if="rowData.row_kind === 'upload'" style="min-width: 195px; max-width: 260px;">
+            <div
+              class="tabular-nums"
+              style="display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 12px; margin-bottom: 4px;"
+            >
+              <template v-if="rowData.task.status === 'uploading'">
+                <span style="color: var(--trans-primary); font-weight: 600;">
+                  {{ formatSpeed(rowData.task.speedBytesPerSec) }}
+                </span>
+                <span style="color: var(--trans-text-secondary);">
+                  剩余 {{ formatDuration(rowData.task.etaSeconds) }}
+                </span>
+              </template>
+              <template v-else-if="rowData.task.status === 'hashing'">
+                <span style="color: var(--trans-primary); font-weight: 600;">校验指纹中...</span>
+                <span style="color: var(--trans-text-secondary);">准备中</span>
+              </template>
+              <template v-else-if="rowData.task.status === 'completing'">
+                <span style="color: var(--trans-primary); font-weight: 600;">校验落盘中...</span>
+                <span style="color: var(--trans-text-secondary);">100%</span>
+              </template>
+              <template v-else-if="rowData.task.status === 'paused'">
+                <span style="color: var(--trans-warning); font-weight: 600;">已暂停</span>
+                <span style="color: var(--trans-text-secondary);">{{ uploadPct(rowData.task) }}%</span>
+              </template>
+              <template v-else-if="rowData.task.status === 'interrupted'">
+                <span style="color: var(--trans-warning); font-weight: 600;">待续传</span>
+                <span style="color: var(--trans-text-secondary);">已落盘 {{ uploadPct(rowData.task) }}%</span>
+              </template>
+              <template v-else-if="rowData.task.status === 'error'">
+                <span
+                  style="color: var(--trans-danger); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;"
+                  :title="rowData.task.errorMessage"
+                >
+                  {{ rowData.task.errorMessage }}
+                </span>
+              </template>
+            </div>
+            <va-progress-bar
+              :model-value="uploadPct(rowData.task)"
+              :color="uploadStatusColor(rowData.task.status)"
+              size="small"
+            />
+          </div>
           <va-chip
+            v-else
             size="small"
             color="success"
             outline
@@ -219,13 +273,60 @@
         </template>
 
         <template #cell(created_at)="{ rowData }">
-          <span class="tabular-nums" style="color: var(--trans-text-secondary); font-size: 13px;">
+          <span v-if="rowData.row_kind === 'upload'" class="tabular-nums" style="color: var(--trans-text-secondary); font-size: 12px; white-space: nowrap;">
+            <template v-if="rowData.task.totalChunks > 0">
+              分片 {{ rowData.task.uploadedCount }}/{{ rowData.task.totalChunks }} · {{ uploadPct(rowData.task) }}%
+            </template>
+            <template v-else>
+              准备分片...
+            </template>
+          </span>
+          <span v-else class="tabular-nums" style="color: var(--trans-text-secondary); font-size: 13px;">
             {{ formatTime(rowData.created_at) }}
           </span>
         </template>
 
         <template #cell(actions)="{ rowData }">
-          <div style="display: flex; align-items: center; gap: 6px; justify-content: flex-end;">
+          <div v-if="rowData.row_kind === 'upload'" style="display: flex; align-items: center; gap: 6px; justify-content: flex-end;">
+            <va-button
+              v-if="rowData.task.status === 'uploading'"
+              preset="secondary"
+              size="small"
+              title="暂停上传"
+              @click="pauseTask(rowData.task)"
+            >
+              <Pause :size="14" />
+            </va-button>
+            <va-button
+              v-if="rowData.task.status === 'paused' || rowData.task.status === 'error'"
+              preset="secondary"
+              size="small"
+              color="primary"
+              title="继续上传"
+              @click="resumeLocalOrPick(rowData.task)"
+            >
+              <Play :size="14" />
+            </va-button>
+            <va-button
+              v-if="rowData.task.status === 'interrupted'"
+              size="small"
+              color="warning"
+              @click="pickFileToResume(rowData.task)"
+            >
+              选择原文件续传
+            </va-button>
+            <va-button
+              v-if="rowData.task.status !== 'completing'"
+              preset="plain"
+              size="small"
+              color="danger"
+              title="取消并清理临时分片"
+              @click="cancelTask(rowData.task)"
+            >
+              <X :size="15" />
+            </va-button>
+          </div>
+          <div v-else style="display: flex; align-items: center; gap: 6px; justify-content: flex-end;">
             <a
               v-if="rowData.can_download"
               :href="api.downloadUrl(rowData.id)"
@@ -282,6 +383,13 @@
       @change="onFilesSelected"
     />
 
+    <input
+      ref="resumeInputRef"
+      type="file"
+      style="display: none;"
+      @change="onResumeFilePicked"
+    />
+
     <!-- Delete confirmation modal -->
     <va-modal v-model="deleteModalOpen" hide-default-actions size="small">
       <h3 style="margin: 0 0 8px; font-size: 17px;">确认删除文件？</h3>
@@ -308,9 +416,13 @@ import {
   ArrowUpNarrowWide,
   FileText,
   FileArchive,
+  Pause,
+  Play,
+  X,
 } from 'lucide-vue-next'
 import { api, type FileView, type FolderView } from '../api/client'
-import { formatBytes, formatTime } from '../utils/format'
+import { useUploadManager, type UploadTask, type UploadTaskStatus } from '../composables/useUploadManager'
+import { formatBytes, formatDuration, formatSpeed, formatTime } from '../utils/format'
 
 const props = defineProps<{
   folders: FolderView[]
@@ -338,6 +450,129 @@ const sortOrder = ref<'desc' | 'asc'>('desc')
 const selectedFiles = ref<FileView[]>([])
 const fileInputRef = ref<HTMLInputElement | null>(null)
 const pendingTargetFolderId = ref<number | null>(null)
+const resumeInputRef = ref<HTMLInputElement | null>(null)
+const pendingResumeTask = ref<UploadTask | null>(null)
+
+const {
+  tasks: uploadTasks,
+  hasLocalFile,
+  pauseTask,
+  resumeTask,
+  cancelTask,
+} = useUploadManager()
+
+type FormalRow = FileView & { row_kind: 'file' }
+type UploadRow = {
+  id: string
+  row_kind: 'upload'
+  folder_id: number
+  folder_name: string
+  folder_visibility: 'public' | 'private'
+  original_name: string
+  size_bytes: number
+  uploaded_bytes: number
+  uploaded_by_name: string
+  created_at: number
+  task: UploadTask
+}
+type WorkspaceRow = FormalRow | UploadRow
+
+const formalRows = computed<FormalRow[]>(() =>
+  files.value.map((f) => ({ ...f, row_kind: 'file' as const })),
+)
+
+const visibleUploadRows = computed<UploadRow[]>(() => {
+  const q = searchQuery.value.trim().toLowerCase()
+  return uploadTasks.value
+    .filter((t) => {
+      if (props.selectedFolderId !== null && t.folderId !== props.selectedFolderId) return false
+      if (q && !t.fileName.toLowerCase().includes(q)) return false
+      return true
+    })
+    .map((t) => {
+      const folder = props.folders.find((f) => f.id === t.folderId)
+      return {
+        id: t.localId,
+        row_kind: 'upload' as const,
+        folder_id: t.folderId,
+        folder_name: t.folderName || folder?.name || '',
+        folder_visibility: folder?.visibility || 'public',
+        original_name: t.fileName,
+        size_bytes: t.sizeBytes,
+        uploaded_bytes: t.uploadedBytes,
+        uploaded_by_name: t.username || '当前用户',
+        created_at: 0,
+        task: t,
+      }
+    })
+})
+
+const tableItems = computed<WorkspaceRow[]>(() => [...visibleUploadRows.value, ...formalRows.value])
+
+const tableSelection = computed<WorkspaceRow[]>({
+  get: () => {
+    const selectedIds = new Set(selectedFiles.value.map((f) => f.id))
+    return formalRows.value.filter((r) => selectedIds.has(r.id))
+  },
+  set: (rows: WorkspaceRow[]) => {
+    selectedFiles.value = rows
+      .filter((r): r is FormalRow => r.row_kind === 'file')
+      .map(({ row_kind: _rk, ...file }) => file)
+  },
+})
+
+function rowBind(item: Record<string, any>): Record<string, string> {
+  return item.row_kind === 'upload' ? { class: 'trans-upload-row' } : {}
+}
+
+function uploadPct(t: UploadTask): number {
+  if (t.status === 'completing') return 100
+  if (t.sizeBytes > 0 && t.uploadedBytes > 0) {
+    return Math.min(100, Math.round((t.uploadedBytes / t.sizeBytes) * 100))
+  }
+  if (!t.totalChunks) return 0
+  return Math.min(100, Math.round((t.uploadedCount / t.totalChunks) * 100))
+}
+
+function uploadStatusColor(s: UploadTaskStatus): string {
+  switch (s) {
+    case 'paused':
+    case 'interrupted':
+      return 'warning'
+    case 'error':
+      return 'danger'
+    default:
+      return 'primary'
+  }
+}
+
+function pickFileToResume(task: UploadTask) {
+  pendingResumeTask.value = task
+  resumeInputRef.value?.click()
+}
+
+function resumeLocalOrPick(task: UploadTask) {
+  if (hasLocalFile(task.localId)) {
+    resumeTask(task)
+  } else {
+    pickFileToResume(task)
+  }
+}
+
+function onResumeFilePicked(ev: Event) {
+  const input = ev.target as HTMLInputElement
+  const picked = input.files?.[0]
+  const target = pendingResumeTask.value
+  input.value = ''
+  pendingResumeTask.value = null
+  if (!picked || !target) return
+
+  if (picked.size !== target.sizeBytes) {
+    emit('notify', '所选文件大小与断点任务不匹配，请重新选择原文件', 'danger')
+    return
+  }
+  resumeTask(target, picked)
+}
 
 const dragCounter = ref(0)
 const dragActive = computed(() => dragCounter.value > 0)
@@ -367,7 +602,7 @@ const columns = computed(() => {
     ...(props.selectedFolderId === null ? [{ key: 'folder_name', label: '所属目录' }] : []),
     { key: 'size_bytes', label: '大小' },
     { key: 'uploaded_by_name', label: '上传者' },
-    { key: 'integrity_status', label: '安全校验' },
+    { key: 'integrity_status', label: '状态 / 校验' },
     { key: 'created_at', label: '上传时间' },
     { key: 'actions', label: '操作', align: 'right' as const },
   ]
@@ -553,5 +788,14 @@ defineExpose({ loadFiles })
   background: var(--trans-bg-canvas);
   color: var(--trans-text-primary);
   font-size: 13px;
+}
+
+:deep(.trans-upload-row) {
+  background-color: rgba(44, 98, 214, 0.04);
+}
+
+:deep(.trans-upload-row td:first-child .va-checkbox) {
+  visibility: hidden;
+  pointer-events: none;
 }
 </style>

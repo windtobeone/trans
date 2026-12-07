@@ -24,6 +24,20 @@
     <template #right>
       <div style="display: flex; align-items: center; gap: 10px;">
         <va-chip
+          v-if="uploadSummary.totalCount > 0"
+          size="small"
+          :color="uploadCapsuleColor"
+          outline
+          style="font-weight: 600; cursor: pointer;"
+          class="tabular-nums"
+          title="点击跳转到对应上传目录"
+          @click="$emit('jump-to-upload', uploadSummary.targetFolderId)"
+        >
+          <UploadCloud :size="13" style="margin-right: 4px;" />
+          {{ uploadCapsuleText }}
+        </va-chip>
+
+        <va-chip
           size="small"
           :color="isHttps ? 'success' : 'warning'"
           outline
@@ -83,8 +97,10 @@
 
 <script setup lang="ts">
 import { computed } from 'vue'
-import { PanelLeft, ShieldCheck, ShieldAlert, Sun, Moon, UserCheck, KeyRound, LogOut, LogIn } from 'lucide-vue-next'
+import { PanelLeft, ShieldCheck, ShieldAlert, Sun, Moon, UserCheck, KeyRound, LogOut, LogIn, UploadCloud } from 'lucide-vue-next'
 import type { UserInfo } from '../api/client'
+import { useUploadManager } from '../composables/useUploadManager'
+import { formatSpeed } from '../utils/format'
 
 defineProps<{
   user: UserInfo | null
@@ -98,7 +114,27 @@ defineEmits<{
   (e: 'open-password'): void
   (e: 'logout'): void
   (e: 'go-home'): void
+  (e: 'jump-to-upload', folderId: number | null): void
 }>()
+
+const { summary: uploadSummary } = useUploadManager()
+
+const uploadCapsuleColor = computed(() => {
+  if (uploadSummary.value.activeCount > 0) return 'primary'
+  if (uploadSummary.value.errorCount > 0) return 'danger'
+  return 'warning'
+})
+
+const uploadCapsuleText = computed(() => {
+  const s = uploadSummary.value
+  if (s.activeCount > 0) {
+    const speedPart = s.totalSpeed > 0 ? ` · ${formatSpeed(s.totalSpeed)}` : ''
+    return `上传中 ${s.activeCount} 项 · ${s.overallPct}%${speedPart}`
+  }
+  if (s.errorCount > 0) return `${s.errorCount} 个上传出错`
+  if (s.pausedCount > 0) return `${s.pausedCount} 个任务已暂停`
+  return `${s.interruptedCount} 个待续传任务`
+})
 
 const isHttps = computed(() => typeof window !== 'undefined' && window.location.protocol === 'https:')
 </script>

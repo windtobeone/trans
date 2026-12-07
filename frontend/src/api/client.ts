@@ -243,32 +243,77 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  uploadChunk: async (uploadId: string, chunkIndex: number, blob: Blob, sha256Hex: string, signal?: AbortSignal) => {
-    const res = await fetch(`/api/uploads/${uploadId}/chunks/${chunkIndex}`, {
-      method: 'PUT',
-      credentials: 'same-origin',
-      headers: {
-        'X-Chunk-SHA256': sha256Hex,
-        'Content-Type': 'application/octet-stream',
-      },
-      body: blob,
-      signal,
-    })
-    const text = await res.text()
-    let parsed: any = null
-    if (text) {
-      try {
-        parsed = JSON.parse(text)
-      } catch {
-        throw new ApiError(res.status, 'INVALID_RESPONSE', text)
+  uploadChunk: (
+    uploadId: string,
+    chunkIndex: number,
+    blob: Blob,
+    sha256Hex: string,
+    signal?: AbortSignal,
+    onProgress?: (loadedBytes: number) => void,
+  ) =>
+    new Promise<{ chunk_index: number; size_bytes: number; sha256: string }>((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(new DOMException('Aborted', 'AbortError'))
+        return
       }
-    }
-    if (!res.ok) {
-      const errObj = parsed?.error
-      throw new ApiError(res.status, errObj?.code || 'CHUNK_ERROR', errObj?.message || `分片上传失败 (${res.status})`)
-    }
-    return parsed?.data as { chunk_index: number; size_bytes: number; sha256: string }
-  },
+      const xhr = new XMLHttpRequest()
+      xhr.open('PUT', `/api/uploads/${uploadId}/chunks/${chunkIndex}`, true)
+      xhr.withCredentials = true
+      xhr.setRequestHeader('X-Chunk-SHA256', sha256Hex)
+      xhr.setRequestHeader('Content-Type', 'application/octet-stream')
+
+      const cleanup = () => {
+        signal?.removeEventListener('abort', onAbort)
+      }
+      const onAbort = () => {
+        xhr.abort()
+      }
+      signal?.addEventListener('abort', onAbort, { once: true })
+
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable) {
+          onProgress?.(ev.loaded)
+        }
+      }
+
+      xhr.onload = () => {
+        cleanup()
+        const text = xhr.responseText || ''
+        let parsed: any = null
+        if (text) {
+          try {
+            parsed = JSON.parse(text)
+          } catch {
+            reject(new ApiError(xhr.status, 'INVALID_RESPONSE', text))
+            return
+          }
+        }
+        if (xhr.status < 200 || xhr.status >= 300) {
+          const errObj = parsed?.error
+          reject(
+            new ApiError(
+              xhr.status,
+              errObj?.code || 'CHUNK_ERROR',
+              errObj?.message || `分片上传失败 (${xhr.status})`,
+            ),
+          )
+          return
+        }
+        resolve(parsed?.data as { chunk_index: number; size_bytes: number; sha256: string })
+      }
+
+      xhr.onerror = () => {
+        cleanup()
+        reject(new ApiError(0, 'NETWORK_ERROR', '网络异常，分片上传中断'))
+      }
+
+      xhr.onabort = () => {
+        cleanup()
+        reject(new DOMException('Aborted', 'AbortError'))
+      }
+
+      xhr.send(blob)
+    }),
 
   completeUpload: (uploadId: string) =>
     request<FileView>(`/api/uploads/${uploadId}/complete`, { method: 'POST' }),

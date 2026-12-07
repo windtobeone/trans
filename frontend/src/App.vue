@@ -10,6 +10,7 @@
         @open-password="openAuthModal('password')"
         @logout="handleLogout"
         @go-home="selectFolder(null)"
+        @jump-to-upload="selectFolder"
       />
     </template>
 
@@ -44,18 +45,12 @@
           :folders="folders"
           @update:active-tab="activeView = $event"
           @refresh-folders="refreshFolders"
-          @refresh-storage="diskUsage = $event"
+          @refresh-storage="onAdminStorageRefreshed"
           @notify="notify"
         />
       </main>
     </template>
   </va-layout>
-
-  <TransferDock
-    ref="transferDockRef"
-    @completed="onUploadCompleted"
-    @notify="notify"
-  />
 
   <LoginModal
     v-model="authModalOpen"
@@ -68,10 +63,10 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useColors, useToast } from 'vuestic-ui'
 import { api, type DiskUsage, type FolderView, type UserInfo } from './api/client'
+import { useUploadManager } from './composables/useUploadManager'
 import TopNavbar from './components/TopNavbar.vue'
 import SidebarNav from './components/SidebarNav.vue'
 import FileWorkspace from './components/FileWorkspace.vue'
-import TransferDock from './components/TransferDock.vue'
 import LoginModal from './components/LoginModal.vue'
 import AdminConsole from './components/AdminConsole.vue'
 
@@ -93,7 +88,13 @@ const authModalOpen = ref(false)
 const authModalMode = ref<'login' | 'password'>('login')
 
 const workspaceRef = ref<InstanceType<typeof FileWorkspace> | null>(null)
-const transferDockRef = ref<InstanceType<typeof TransferDock> | null>(null)
+
+const {
+  setHandlers: setUploadHandlers,
+  enqueueFiles,
+  syncActiveFromServer,
+  clearAllOnLogout,
+} = useUploadManager()
 
 function onResize() {
   windowWidth.value = window.innerWidth
@@ -163,7 +164,14 @@ async function bootstrap() {
   await refreshFolders()
   await refreshAdminStorage()
   if (user.value) {
-    await transferDockRef.value?.syncActiveFromServer()
+    await syncActiveFromServer()
+  }
+}
+
+function onAdminStorageRefreshed(usage: DiskUsage) {
+  diskUsage.value = usage
+  if (user.value) {
+    void syncActiveFromServer()
   }
 }
 
@@ -174,7 +182,7 @@ async function onAuthSuccess(loggedUser?: UserInfo) {
     await refreshFolders()
     await refreshAdminStorage()
     await workspaceRef.value?.loadFiles(1)
-    await transferDockRef.value?.syncActiveFromServer()
+    await syncActiveFromServer()
   } else {
     notify('密码修改成功', 'success')
   }
@@ -186,14 +194,14 @@ async function handleLogout() {
   diskUsage.value = null
   activeView.value = 'files'
   selectedFolderId.value = null
-  transferDockRef.value?.clearAllOnLogout()
+  clearAllOnLogout()
   await refreshFolders()
   await workspaceRef.value?.loadFiles(1)
   notify('已退出登录', 'info')
 }
 
 function handleUploadFiles(fileList: FileList, folderId: number, folderName: string) {
-  transferDockRef.value?.enqueueFiles(fileList, folderId, folderName)
+  enqueueFiles(fileList, folderId, folderName, user.value?.username || '当前用户')
 }
 
 async function onUploadCompleted() {
@@ -201,6 +209,11 @@ async function onUploadCompleted() {
   await refreshAdminStorage()
   await workspaceRef.value?.loadFiles()
 }
+
+setUploadHandlers({
+  onCompleted: onUploadCompleted,
+  onNotify: notify,
+})
 
 onMounted(() => {
   window.addEventListener('resize', onResize)
