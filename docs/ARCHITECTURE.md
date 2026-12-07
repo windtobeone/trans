@@ -61,12 +61,12 @@ Trans 是一个面向局域网的**多权限安全文件传输 Web 服务**，�
 │       ├── styles/theme.css
 │       ├── api/client.ts
 │       ├── workers/hash.worker.ts
+│       ├── composables/useUploadManager.ts
 │       ├── utils/format.ts
 │       └── components/
 │           ├── TopNavbar.vue
 │           ├── SidebarNav.vue
 │           ├── FileWorkspace.vue
-│           ├── TransferDock.vue
 │           ├── LoginModal.vue
 │           └── AdminConsole.vue
 ├── docker/
@@ -214,7 +214,7 @@ PRAGMA busy_timeout = 5000;
 - **核心交互要求**：
   - 所有数字列（文件大小、速率、分片数、时间戳）启用 `font-variant-numeric: tabular-nums`。
   - 时间筛选区采用 `VaButtonToggle`（`全部` / `今天` / `近 7 天` / `近 30 天` / `自定义`）。
-  - 拥有上传权限的目录开启全工作区 Drag & Drop 覆盖层提示；右下角悬浮可折叠 `TransferDock` 显示 20 GB 分片队列与断点重连引导。
+  - 拥有上传权限的目录开启全工作区 Drag & Drop 覆盖层提示；上传状态由全局常驻 `useUploadManager` 托管，在 `FileWorkspace` 文件列表顶部以置顶行内嵌展示上传进度（`已传 / 总大小`、进度条、实时速率与剩余时间、暂停/续传/取消操作），完结后原地无缝切换为正式文件行；`TopNavbar` 同步提供极简全局传输状态胶囊，点击可一键跳转至对应上传目录。
 
 ---
 
