@@ -43,10 +43,10 @@
 
     <!-- Header & Filter Card -->
     <va-card class="trans-card" style="padding: 16px 18px;">
-      <div style="display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 14px;">
-        <div>
-          <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
-            <h2 style="margin: 0; font-size: 18px; font-weight: 700;">
+      <div class="trans-workspace-header-row">
+        <div class="trans-workspace-header-left">
+          <div class="trans-workspace-title-row">
+            <h2 style="margin: 0; font-size: 18px; font-weight: 700; line-height: 24px; white-space: nowrap;">
               {{ currentFolder ? currentFolder.name : '全部可见文件' }}
             </h2>
             <va-chip
@@ -64,13 +64,13 @@
               可删除
             </va-chip>
           </div>
-          <p v-if="currentFolder?.description" style="margin: 4px 0 0; font-size: 13px; color: var(--trans-text-secondary);">
-            {{ currentFolder.description }}
+          <p class="trans-workspace-desc">
+            {{ currentFolder ? (currentFolder.description || '暂无目录说明') : '跨所有授权目录统一浏览与检索文件' }}
           </p>
         </div>
 
         <!-- Primary Upload & Batch Actions -->
-        <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+        <div class="trans-workspace-actions">
           <va-button-group v-if="selectedFiles.length > 0" preset="secondary">
             <va-button color="primary" size="small" @click="batchDownload">
               <Download :size="14" style="margin-right: 5px;" /> 打包下载 ({{ selectedFiles.length }})
@@ -177,7 +177,7 @@
       >
         <!-- Header Slots: Column Sorting & Selection Summary -->
         <template #header(original_name)>
-          <div style="display: flex; align-items: center; gap: 12px;">
+          <div class="trans-th-slot">
             <button type="button" class="trans-sort-header" @click="toggleSort('original_name')">
               <span>文件名</span>
               <ArrowUp v-if="sortBy === 'original_name' && sortOrder === 'asc'" :size="13" class="trans-sort-active" />
@@ -191,25 +191,31 @@
         </template>
 
         <template #header(size_bytes)>
-          <button type="button" class="trans-sort-header" @click="toggleSort('size_bytes')">
-            <span>大小</span>
-            <ArrowUp v-if="sortBy === 'size_bytes' && sortOrder === 'asc'" :size="13" class="trans-sort-active" />
-            <ArrowDown v-else-if="sortBy === 'size_bytes' && sortOrder === 'desc'" :size="13" class="trans-sort-active" />
-            <ArrowUpDown v-else :size="13" class="trans-sort-idle" />
-          </button>
+          <div class="trans-th-slot">
+            <button type="button" class="trans-sort-header" @click="toggleSort('size_bytes')">
+              <span>大小</span>
+              <ArrowUp v-if="sortBy === 'size_bytes' && sortOrder === 'asc'" :size="13" class="trans-sort-active" />
+              <ArrowDown v-else-if="sortBy === 'size_bytes' && sortOrder === 'desc'" :size="13" class="trans-sort-active" />
+              <ArrowUpDown v-else :size="13" class="trans-sort-idle" />
+            </button>
+          </div>
         </template>
 
         <template #header(file_type)>
-          <span>{{ selectedFolderId === null ? '类型 · 目录' : '类型' }}</span>
+          <div class="trans-th-slot">
+            <span>{{ selectedFolderId === null ? '类型 · 目录' : '类型' }}</span>
+          </div>
         </template>
 
         <template #header(created_at)>
-          <button type="button" class="trans-sort-header" @click="toggleSort('created_at')">
-            <span>上传时间</span>
-            <ArrowUp v-if="sortBy === 'created_at' && sortOrder === 'asc'" :size="13" class="trans-sort-active" />
-            <ArrowDown v-else-if="sortBy === 'created_at' && sortOrder === 'desc'" :size="13" class="trans-sort-active" />
-            <ArrowUpDown v-else :size="13" class="trans-sort-idle" />
-          </button>
+          <div class="trans-th-slot">
+            <button type="button" class="trans-sort-header" @click="toggleSort('created_at')">
+              <span>上传时间</span>
+              <ArrowUp v-if="sortBy === 'created_at' && sortOrder === 'asc'" :size="13" class="trans-sort-active" />
+              <ArrowDown v-else-if="sortBy === 'created_at' && sortOrder === 'desc'" :size="13" class="trans-sort-active" />
+              <ArrowUpDown v-else :size="13" class="trans-sort-idle" />
+            </button>
+          </div>
         </template>
 
         <!-- File Name + Inline Hover Actions -->
@@ -302,6 +308,7 @@
               </button>
               <va-dropdown
                 placement="bottom-end"
+                :model-value="activeMenuId === rowData.id"
                 @update:model-value="(open: boolean) => (activeMenuId = open ? rowData.id : null)"
               >
                 <template #anchor>
@@ -314,70 +321,60 @@
                     <MoreHorizontal :size="16" />
                   </button>
                 </template>
-                <va-dropdown-content style="min-width: 168px; padding: 6px;">
-                  <div style="display: flex; flex-direction: column; gap: 2px;">
-                    <a
-                      v-if="rowData.can_download"
-                      :href="api.downloadUrl(rowData.id)"
-                      style="text-decoration: none;"
-                    >
-                      <va-button preset="plain" size="small" style="width: 100%; justify-content: flex-start;">
-                        <Download :size="14" style="margin-right: 8px;" /> 下载文件
-                      </va-button>
-                    </a>
-                    <va-button
-                      v-if="canMoveFile(rowData)"
-                      preset="plain"
-                      size="small"
-                      style="width: 100%; justify-content: flex-start;"
-                      @click="openMoveModal([rowData])"
-                    >
-                      <FolderInput :size="14" style="margin-right: 8px;" /> 移动到
-                    </va-button>
-                    <va-button
-                      v-if="canRenameFile(rowData)"
-                      preset="plain"
-                      size="small"
-                      style="width: 100%; justify-content: flex-start;"
-                      @click="openRenameModal(rowData)"
-                    >
-                      <Pencil :size="14" style="margin-right: 8px;" /> 重命名
-                    </va-button>
-                    <va-button
-                      preset="plain"
-                      size="small"
-                      style="width: 100%; justify-content: flex-start;"
-                      @click="openDetailModal(rowData)"
-                    >
-                      <Info :size="14" style="margin-right: 8px;" /> 详细信息
-                    </va-button>
-                    <va-button
-                      preset="plain"
-                      size="small"
-                      style="width: 100%; justify-content: flex-start;"
-                      @click="copyValue(rowData.original_name, '文件名')"
-                    >
-                      <Copy :size="14" style="margin-right: 8px;" /> 复制文件名
-                    </va-button>
-                    <va-button
-                      preset="plain"
-                      size="small"
-                      style="width: 100%; justify-content: flex-start;"
-                      @click="copyValue(rowData.sha256, 'SHA-256 摘要')"
-                    >
-                      <ShieldCheck :size="14" style="margin-right: 8px;" /> 复制 SHA-256
-                    </va-button>
-                    <va-button
-                      v-if="rowData.can_delete"
-                      preset="plain"
-                      size="small"
-                      color="danger"
-                      style="width: 100%; justify-content: flex-start;"
-                      @click="confirmSingleDelete(rowData)"
-                    >
-                      <Trash2 :size="14" style="margin-right: 8px;" /> 删除文件
-                    </va-button>
-                  </div>
+                <va-dropdown-content class="trans-more-dropdown">
+                  <button
+                    v-if="canMoveFile(rowData)"
+                    type="button"
+                    class="trans-dropdown-item"
+                    @click="activeMenuId = null; openMoveModal([rowData])"
+                  >
+                    移动到
+                  </button>
+                  <button
+                    v-if="canRenameFile(rowData)"
+                    type="button"
+                    class="trans-dropdown-item"
+                    @click="activeMenuId = null; openRenameModal(rowData)"
+                  >
+                    重命名
+                  </button>
+                  <button
+                    type="button"
+                    class="trans-dropdown-item"
+                    @click="activeMenuId = null; openDetailModal(rowData)"
+                  >
+                    详细信息
+                  </button>
+                  <button
+                    type="button"
+                    class="trans-dropdown-item"
+                    @click="activeMenuId = null; copyValue(rowData.original_name, '文件名')"
+                  >
+                    复制文件名
+                  </button>
+                  <button
+                    type="button"
+                    class="trans-dropdown-item"
+                    @click="activeMenuId = null; copyValue(rowData.sha256, 'SHA-256 摘要')"
+                  >
+                    复制 SHA-256
+                  </button>
+                  <a
+                    v-if="rowData.can_download"
+                    :href="api.downloadUrl(rowData.id)"
+                    class="trans-dropdown-item"
+                    @click="activeMenuId = null"
+                  >
+                    下载
+                  </a>
+                  <button
+                    v-if="rowData.can_delete"
+                    type="button"
+                    class="trans-dropdown-item trans-dropdown-item--danger"
+                    @click="activeMenuId = null; confirmSingleDelete(rowData)"
+                  >
+                    删除
+                  </button>
                 </va-dropdown-content>
               </va-dropdown>
             </div>
@@ -1398,6 +1395,55 @@ defineExpose({ loadFiles })
 </script>
 
 <style scoped>
+.trans-workspace-header-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  min-height: 52px;
+  margin-bottom: 14px;
+}
+
+.trans-workspace-header-left {
+  min-width: 0;
+  flex: 1;
+}
+
+.trans-workspace-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 28px;
+  flex-wrap: wrap;
+}
+
+.trans-workspace-desc {
+  margin: 4px 0 0;
+  font-size: 13px;
+  line-height: 20px;
+  height: 20px;
+  color: var(--trans-text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.trans-workspace-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 36px;
+  flex-wrap: nowrap;
+  flex-shrink: 0;
+}
+
+.trans-th-slot {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 24px;
+}
+
 .trans-date-input {
   padding: 5px 10px;
   border-radius: 6px;
@@ -1436,11 +1482,16 @@ defineExpose({ loadFiles })
 .trans-selection-pill {
   font-size: 12px;
   font-weight: 600;
+  line-height: 18px;
+  height: 20px;
+  display: inline-flex;
+  align-items: center;
   color: var(--trans-primary);
   background: var(--trans-sidebar-active);
-  padding: 2px 8px;
+  padding: 1px 8px;
   border-radius: 999px;
   white-space: nowrap;
+  flex-shrink: 0;
 }
 
 :deep(.va-data-table__table-td) {
@@ -1699,5 +1750,47 @@ defineExpose({ loadFiles })
 .trans-move-folder-item--disabled {
   opacity: 0.48;
   cursor: not-allowed;
+}
+</style>
+
+<style>
+.va-dropdown__content.trans-more-dropdown {
+  min-width: 178px;
+  padding: 6px 0 !important;
+  border-radius: 10px !important;
+  border: 1px solid var(--trans-border) !important;
+  background: var(--trans-bg-surface) !important;
+  box-shadow: 0 10px 28px rgba(41, 40, 36, 0.14) !important;
+}
+
+.trans-dropdown-item {
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+  padding: 10px 18px;
+  border: none;
+  background: transparent;
+  color: var(--trans-text-primary);
+  font-size: 14px;
+  font-weight: 400;
+  line-height: 1.4;
+  text-align: left;
+  text-decoration: none;
+  cursor: pointer;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.trans-dropdown-item:hover {
+  background-color: var(--trans-sidebar-hover);
+  color: var(--trans-primary);
+}
+
+.trans-dropdown-item--danger {
+  color: var(--trans-danger);
+}
+
+.trans-dropdown-item--danger:hover {
+  background-color: rgba(220, 38, 38, 0.08);
+  color: var(--trans-danger);
 }
 </style>
