@@ -76,6 +76,14 @@
               <Download :size="14" style="margin-right: 5px;" /> 打包下载 ({{ selectedFiles.length }})
             </va-button>
             <va-button
+              v-if="canBatchMove"
+              color="primary"
+              size="small"
+              @click="openMoveModal(selectedFiles)"
+            >
+              <FolderInput :size="14" style="margin-right: 5px;" /> 移动到
+            </va-button>
+            <va-button
               v-if="canBatchDelete"
               color="danger"
               size="small"
@@ -318,6 +326,24 @@
                       </va-button>
                     </a>
                     <va-button
+                      v-if="canMoveFile(rowData)"
+                      preset="plain"
+                      size="small"
+                      style="width: 100%; justify-content: flex-start;"
+                      @click="openMoveModal([rowData])"
+                    >
+                      <FolderInput :size="14" style="margin-right: 8px;" /> 移动到
+                    </va-button>
+                    <va-button
+                      v-if="canRenameFile(rowData)"
+                      preset="plain"
+                      size="small"
+                      style="width: 100%; justify-content: flex-start;"
+                      @click="openRenameModal(rowData)"
+                    >
+                      <Pencil :size="14" style="margin-right: 8px;" /> 重命名
+                    </va-button>
+                    <va-button
                       preset="plain"
                       size="small"
                       style="width: 100%; justify-content: flex-start;"
@@ -557,6 +583,75 @@
       </template>
     </va-modal>
 
+    <!-- Rename Modal -->
+    <va-modal v-model="renameModalOpen" hide-default-actions size="small">
+      <div style="display: flex; align-items: center; gap: 8px; margin-bottom: 12px;">
+        <Pencil :size="17" style="color: var(--trans-primary);" />
+        <h3 style="margin: 0; font-size: 17px; font-weight: 700;">重命名文件</h3>
+      </div>
+      <p style="margin: 0 0 10px; font-size: 12px; color: var(--trans-text-secondary);">
+        仅修改文件名与类型识别，不会拷贝或改动磁盘上的物理文件。
+      </p>
+      <input
+        ref="renameInputRef"
+        v-model="renameInput"
+        type="text"
+        class="trans-rename-input"
+        placeholder="输入新的文件名（含扩展名）"
+        @keydown.enter.prevent="executeRename"
+      />
+      <div style="display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px;">
+        <va-button preset="secondary" @click="renameModalOpen = false">取消</va-button>
+        <va-button color="primary" :loading="renaming" @click="executeRename">确认重命名</va-button>
+      </div>
+    </va-modal>
+
+    <!-- Move File(s) Modal -->
+    <va-modal v-model="moveModalOpen" hide-default-actions size="small">
+      <div style="display: flex; align-items: center; gap: 8px; margin-bottom: 10px;">
+        <FolderInput :size="17" style="color: var(--trans-primary);" />
+        <h3 style="margin: 0; font-size: 17px; font-weight: 700;">
+          {{ moveTargets.length > 1 ? `批量移动 ${moveTargets.length} 个文件` : '移动文件' }}
+        </h3>
+      </div>
+      <p style="margin: 0 0 12px; font-size: 12px; color: var(--trans-text-secondary); word-break: break-all;">
+        {{ moveTargets.length === 1 ? `将「${moveTargets[0].original_name}」移动到：` : '选择目标目录（仅展示您拥有上传权限的目录）：' }}
+      </p>
+      <div style="display: flex; flex-direction: column; gap: 6px; max-height: 240px; overflow-y: auto;">
+        <button
+          v-for="uf in uploadableFolders"
+          :key="uf.id"
+          type="button"
+          class="trans-move-folder-item"
+          :class="{
+            'trans-move-folder-item--active': moveTargetFolderId === uf.id,
+            'trans-move-folder-item--disabled': isSameFolderForAllTargets(uf.id),
+          }"
+          :disabled="isSameFolderForAllTargets(uf.id)"
+          @click="moveTargetFolderId = uf.id"
+        >
+          <div style="display: flex; align-items: center; gap: 8px;">
+            <FolderInput :size="15" />
+            <span style="font-weight: 600;">{{ uf.name }}</span>
+          </div>
+          <span style="font-size: 11px; color: var(--trans-text-secondary);">
+            {{ isSameFolderForAllTargets(uf.id) ? '当前所在目录' : (uf.visibility === 'public' ? '公开' : '私有') }}
+          </span>
+        </button>
+      </div>
+      <div style="display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px;">
+        <va-button preset="secondary" @click="moveModalOpen = false">取消</va-button>
+        <va-button
+          color="primary"
+          :loading="moving"
+          :disabled="moveTargetFolderId == null"
+          @click="executeMove"
+        >
+          确认移动
+        </va-button>
+      </div>
+    </va-modal>
+
     <!-- Delete confirmation modal -->
     <va-modal v-model="deleteModalOpen" hide-default-actions size="small">
       <h3 style="margin: 0 0 8px; font-size: 17px;">确认删除文件？</h3>
@@ -588,6 +683,24 @@
             <Download :size="15" />
             <span>下载</span>
           </a>
+          <button
+            v-if="canMoveFile(contextMenu.row)"
+            type="button"
+            class="trans-context-item"
+            @click="runContextAction(() => openMoveModal([contextMenu.row as FormalRow]))"
+          >
+            <FolderInput :size="15" />
+            <span>移动到</span>
+          </button>
+          <button
+            v-if="canRenameFile(contextMenu.row)"
+            type="button"
+            class="trans-context-item"
+            @click="runContextAction(() => openRenameModal(contextMenu.row as FormalRow))"
+          >
+            <Pencil :size="15" />
+            <span>重命名</span>
+          </button>
           <button
             type="button"
             class="trans-context-item"
@@ -622,6 +735,15 @@
             >
               <Download :size="15" />
               <span>打包下载已选 ({{ selectedFiles.length }})</span>
+            </button>
+            <button
+              v-if="canBatchMove"
+              type="button"
+              class="trans-context-item"
+              @click="runContextAction(() => openMoveModal(selectedFiles))"
+            >
+              <FolderInput :size="15" />
+              <span>批量移动到 ({{ selectedFiles.length }})</span>
             </button>
             <button
               v-if="canBatchDelete"
@@ -690,7 +812,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   UploadCloud,
   Upload,
@@ -706,6 +828,8 @@ import {
   MoreHorizontal,
   Info,
   Copy,
+  Pencil,
+  FolderInput,
   Pause,
   Play,
   X,
@@ -746,6 +870,17 @@ const pendingResumeTask = ref<UploadTask | null>(null)
 
 const detailModalOpen = ref(false)
 const detailTarget = ref<FileView | null>(null)
+
+const renameModalOpen = ref(false)
+const renaming = ref(false)
+const renameTarget = ref<FileView | null>(null)
+const renameInput = ref('')
+const renameInputRef = ref<HTMLInputElement | null>(null)
+
+const moveModalOpen = ref(false)
+const moving = ref(false)
+const moveTargets = ref<FileView[]>([])
+const moveTargetFolderId = ref<number | null>(null)
 
 const contextMenu = ref<{
   visible: boolean
@@ -861,7 +996,7 @@ function onRowContextMenu(payload: { event: MouseEvent; item: Record<string, any
   if (!matched) return
 
   const menuWidth = 198
-  const menuHeight = matched.row_kind === 'file' ? 240 : 120
+  const menuHeight = matched.row_kind === 'file' ? 300 : 120
   const x = Math.max(8, Math.min(payload.event.clientX, window.innerWidth - menuWidth - 12))
   const y = Math.max(8, Math.min(payload.event.clientY, window.innerHeight - menuHeight - 12))
   contextMenu.value = { visible: true, x, y, row: matched }
@@ -948,6 +1083,91 @@ function openDetailModal(f: FileView) {
   detailModalOpen.value = true
 }
 
+function canRenameFile(f: FileView): boolean {
+  return f.can_delete
+}
+
+function canMoveFile(f: FileView): boolean {
+  return f.can_delete && uploadableFolders.value.some((uf) => uf.id !== f.folder_id)
+}
+
+function isSameFolderForAllTargets(folderId: number): boolean {
+  return moveTargets.value.length > 0 && moveTargets.value.every((f) => f.folder_id === folderId)
+}
+
+function openRenameModal(f: FileView) {
+  renameTarget.value = f
+  renameInput.value = f.original_name
+  renameModalOpen.value = true
+  void nextTick(() => {
+    const el = renameInputRef.value
+    if (!el) return
+    el.focus()
+    const dotIdx = f.original_name.lastIndexOf('.')
+    el.setSelectionRange(0, dotIdx > 0 ? dotIdx : f.original_name.length)
+  })
+}
+
+async function executeRename() {
+  if (!renameTarget.value || renaming.value) return
+  const trimmed = renameInput.value.trim()
+  if (!trimmed) {
+    emit('notify', '文件名不能为空', 'warning')
+    return
+  }
+  if (/[/\\]/.test(trimmed)) {
+    emit('notify', '文件名不能包含路径分隔符 / 或 \\', 'warning')
+    return
+  }
+  if (trimmed === renameTarget.value.original_name) {
+    renameModalOpen.value = false
+    return
+  }
+  renaming.value = true
+  try {
+    await api.updateFile(renameTarget.value.id, { original_name: trimmed })
+    renameModalOpen.value = false
+    emit('notify', '文件已重命名', 'success')
+    await loadFiles(page.value)
+  } catch (err: any) {
+    emit('notify', err?.message || '重命名失败', 'danger')
+  } finally {
+    renaming.value = false
+  }
+}
+
+function openMoveModal(targets: FileView[]) {
+  if (targets.length === 0) return
+  moveTargets.value = targets
+  const firstDest = uploadableFolders.value.find((uf) => !targets.every((f) => f.folder_id === uf.id))
+  moveTargetFolderId.value = firstDest?.id ?? null
+  moveModalOpen.value = true
+}
+
+async function executeMove() {
+  if (moveTargets.value.length === 0 || moveTargetFolderId.value == null || moving.value) return
+  const targetId = moveTargetFolderId.value
+  moving.value = true
+  try {
+    if (moveTargets.value.length === 1) {
+      await api.updateFile(moveTargets.value[0].id, { folder_id: targetId })
+    } else {
+      await api.batchMoveFiles(
+        moveTargets.value.map((f) => f.id),
+        targetId,
+      )
+    }
+    moveModalOpen.value = false
+    emit('notify', '文件已移动', 'success')
+    emit('refresh-folders')
+    await loadFiles(page.value)
+  } catch (err: any) {
+    emit('notify', err?.message || '移动失败', 'danger')
+  } finally {
+    moving.value = false
+  }
+}
+
 async function copyValue(value: string, label: string) {
   try {
     if (navigator.clipboard?.writeText) {
@@ -1007,6 +1227,12 @@ const canUploadTarget = computed(() => uploadTargetFolder.value !== null)
 
 const canBatchDelete = computed(() =>
   selectedFiles.value.length > 0 && selectedFiles.value.every((f) => f.can_delete),
+)
+
+const canBatchMove = computed(
+  () =>
+    canBatchDelete.value &&
+    uploadableFolders.value.some((uf) => !selectedFiles.value.every((f) => f.folder_id === uf.id)),
 )
 
 const totalPages = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)))
@@ -1425,5 +1651,53 @@ defineExpose({ loadFiles })
   border: 1px solid var(--trans-border);
   word-break: break-all;
   flex: 1;
+}
+
+.trans-rename-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 9px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--trans-border);
+  background: var(--trans-bg-canvas);
+  color: var(--trans-text-primary);
+  font-size: 14px;
+  outline: none;
+  transition: border-color 0.15s ease;
+}
+
+.trans-rename-input:focus {
+  border-color: var(--trans-primary);
+}
+
+.trans-move-folder-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--trans-border);
+  background: var(--trans-bg-canvas);
+  color: var(--trans-text-primary);
+  font-size: 13px;
+  cursor: pointer;
+  transition: border-color 0.12s ease, background-color 0.12s ease;
+}
+
+.trans-move-folder-item:hover:not(:disabled) {
+  border-color: var(--trans-primary);
+  background: var(--trans-sidebar-hover);
+}
+
+.trans-move-folder-item--active {
+  border-color: var(--trans-primary);
+  background: var(--trans-sidebar-active);
+  color: var(--trans-primary);
+}
+
+.trans-move-folder-item--disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
 }
 </style>

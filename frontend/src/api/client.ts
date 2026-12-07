@@ -201,6 +201,20 @@ export const api = {
     return request<FileListResponse>(`/api/files?${qs.toString()}`)
   },
 
+  updateFile: (id: string, payload: { original_name?: string; folder_id?: number }) =>
+    request<FileView>(`/api/files/${id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  batchMoveFiles: (file_ids: string[], target_folder_id: number) =>
+    request<{ moved_count: number }>('/api/files/batch-move', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ file_ids, target_folder_id }),
+    }),
+
   deleteFile: (id: string) =>
     request<{ deleted: boolean }>(`/api/files/${id}`, { method: 'DELETE' }),
 
