@@ -1,0 +1,112 @@
+:root {
+  --trans-bg-canvas: #f3f1ec;
+  --trans-bg-surface: #faf8f4;
+  --trans-bg-sidebar: #eae7e0;
+  --trans-bg-navbar: #f7f5ef;
+  --trans-sidebar-active: #d7e4f5;
+  --trans-sidebar-hover: rgba(44, 98, 214, 0.08);
+  --trans-border: #dfd9ce;
+  --trans-text-primary: #292824;
+  --trans-text-secondary: #6b6860;
+  --trans-primary: #2c62d6;
+  --trans-success: #15803d;
+  --trans-warning: #d97706;
+  --trans-danger: #dc2626;
+}
+
+html.trans-dark {
+  --trans-bg-canvas: #1c1b18;
+  --trans-bg-surface: #252420;
+  --trans-bg-sidebar: #201f1b;
+  --trans-bg-navbar: #23221e;
+  --trans-sidebar-active: rgba(75, 131, 242, 0.22);
+  --trans-sidebar-hover: rgba(120, 165, 255, 0.1);
+  --trans-border: #38352e;
+  --trans-text-primary: #ece9e0;
+  --trans-text-secondary: #a5a095;
+  --trans-primary: #5b8ef4;
+  --trans-success: #34d399;
+  --trans-warning: #fbbf24;
+  --trans-danger: #f87171;
+}
+
+html,
+body,
+#app {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  background-color: var(--trans-bg-canvas);
+  color: var(--trans-text-primary);
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Vuestic Warm Paper Overrides */
+.va-navbar {
+  background-color: var(--trans-bg-navbar) !important;
+  border-bottom: 1px solid var(--trans-border) !important;
+  color: var(--trans-text-primary) !important;
+}
+
+.va-sidebar {
+  background-color: var(--trans-bg-sidebar) !important;
+  border-right: 1px solid var(--trans-border) !important;
+  color: var(--trans-text-primary) !important;
+}
+
+.trans-card {
+  background-color: var(--trans-bg-surface) !important;
+  border: 1px solid var(--trans-border) !important;
+  border-radius: 10px !important;
+  box-shadow: 0 1px 2px rgba(41, 40, 36, 0.04) !important;
+}
+
+.trans-sidebar-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 14px;
+  cursor: pointer;
+  color: var(--trans-text-primary);
+  font-size: 14px;
+  transition: background-color 0.15s ease, color 0.15s ease;
+  border-left: 3px solid transparent;
+  user-select: none;
+}
+
+.trans-sidebar-item:hover {
+  background-color: var(--trans-sidebar-hover);
+}
+
+.trans-sidebar-item.active {
+  background-color: var(--trans-sidebar-active);
+  color: var(--trans-primary);
+  font-weight: 600;
+  border-left-color: var(--trans-primary);
+}
+
+.trans-section-label {
+  padding: 14px 16px 6px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--trans-text-secondary);
+}
+
+.va-data-table {
+  --va-data-table-thead-color: var(--trans-text-secondary);
+  background-color: transparent !important;
+}
+
+.va-modal__container .va-modal__dialog {
+  background-color: var(--trans-bg-surface) !important;
+  color: var(--trans-text-primary) !important;
+  border: 1px solid var(--trans-border) !important;
+}
