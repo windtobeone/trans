@@ -165,6 +165,7 @@
         select-mode="multiple"
         items-track-by="id"
         no-data-html="<div style='padding:36px;color:var(--trans-text-secondary);'>暂无符合条件的文件</div>"
+        @row:contextmenu="onRowContextMenu"
       >
         <!-- Header Slots: Column Sorting & Selection Summary -->
         <template #header(original_name)>
@@ -427,15 +428,13 @@
           </div>
         </template>
 
-        <!-- Created At / Chunk Progress Column -->
+        <!-- Created At / Upload Percentage Column -->
         <template #cell(created_at)="{ rowData }">
           <span v-if="rowData.row_kind === 'upload'" class="tabular-nums" style="color: var(--trans-text-secondary); font-size: 12px; white-space: nowrap;">
-            <template v-if="rowData.task.totalChunks > 0">
-              分片 {{ rowData.task.uploadedCount }}/{{ rowData.task.totalChunks }} · {{ uploadPct(rowData.task) }}%
-            </template>
-            <template v-else>
-              准备分片...
-            </template>
+            <template v-if="rowData.task.status === 'hashing'">准备中</template>
+            <template v-else-if="rowData.task.status === 'completing'">校验落盘</template>
+            <template v-else-if="rowData.task.status === 'error'">上传失败</template>
+            <template v-else>{{ uploadPct(rowData.task) }}%</template>
           </span>
           <span v-else class="tabular-nums" style="color: var(--trans-text-secondary); font-size: 13px; white-space: nowrap;">
             {{ formatTime(rowData.created_at) }}
@@ -569,11 +568,129 @@
         <va-button color="danger" :loading="deleting" @click="executeDelete">确认删除</va-button>
       </div>
     </va-modal>
+
+    <!-- Row Right-Click Context Menu -->
+    <Teleport to="body">
+      <div
+        v-if="contextMenu.visible && contextMenu.row"
+        class="trans-context-menu"
+        :style="{ left: `${contextMenu.x}px`, top: `${contextMenu.y}px` }"
+        @pointerdown.stop
+        @contextmenu.prevent
+      >
+        <template v-if="contextMenu.row.row_kind === 'file'">
+          <a
+            v-if="contextMenu.row.can_download"
+            :href="api.downloadUrl(contextMenu.row.id)"
+            class="trans-context-item"
+            @click="closeContextMenu()"
+          >
+            <Download :size="15" />
+            <span>下载</span>
+          </a>
+          <button
+            type="button"
+            class="trans-context-item"
+            @click="runContextAction(() => openDetailModal(contextMenu.row as FormalRow))"
+          >
+            <Info :size="15" />
+            <span>详细信息</span>
+          </button>
+          <button
+            type="button"
+            class="trans-context-item"
+            @click="runContextAction(() => copyValue(contextMenu.row!.original_name, '文件名'))"
+          >
+            <Copy :size="15" />
+            <span>复制文件名</span>
+          </button>
+          <button
+            type="button"
+            class="trans-context-item"
+            @click="runContextAction(() => copyValue((contextMenu.row as FormalRow).sha256, 'SHA-256 摘要'))"
+          >
+            <ShieldCheck :size="15" />
+            <span>复制 SHA-256</span>
+          </button>
+
+          <template v-if="selectedFiles.length > 1 && selectedIdSet.has(contextMenu.row.id)">
+            <div class="trans-context-divider" />
+            <button
+              type="button"
+              class="trans-context-item"
+              @click="runContextAction(() => batchDownload())"
+            >
+              <Download :size="15" />
+              <span>打包下载已选 ({{ selectedFiles.length }})</span>
+            </button>
+            <button
+              v-if="canBatchDelete"
+              type="button"
+              class="trans-context-item trans-context-item--danger"
+              @click="runContextAction(() => confirmBatchDelete())"
+            >
+              <Trash2 :size="15" />
+              <span>批量删除 ({{ selectedFiles.length }})</span>
+            </button>
+          </template>
+          <template v-else-if="contextMenu.row.can_delete">
+            <div class="trans-context-divider" />
+            <button
+              type="button"
+              class="trans-context-item trans-context-item--danger"
+              @click="runContextAction(() => confirmSingleDelete(contextMenu.row as FormalRow))"
+            >
+              <Trash2 :size="15" />
+              <span>删除</span>
+            </button>
+          </template>
+        </template>
+
+        <template v-else>
+          <button
+            v-if="contextMenu.row.task.status === 'uploading'"
+            type="button"
+            class="trans-context-item"
+            @click="runContextAction(() => pauseTask((contextMenu.row as UploadRow).task))"
+          >
+            <Pause :size="15" />
+            <span>暂停上传</span>
+          </button>
+          <button
+            v-if="contextMenu.row.task.status === 'paused' || contextMenu.row.task.status === 'error'"
+            type="button"
+            class="trans-context-item"
+            @click="runContextAction(() => resumeLocalOrPick((contextMenu.row as UploadRow).task))"
+          >
+            <Play :size="15" />
+            <span>继续上传</span>
+          </button>
+          <button
+            v-if="contextMenu.row.task.status === 'interrupted'"
+            type="button"
+            class="trans-context-item"
+            @click="runContextAction(() => pickFileToResume((contextMenu.row as UploadRow).task))"
+          >
+            <Upload :size="15" />
+            <span>选择原文件续传</span>
+          </button>
+          <button
+            v-if="contextMenu.row.task.status !== 'completing'"
+            type="button"
+            class="trans-context-item trans-context-item--danger"
+            @click="runContextAction(() => cancelTask((contextMenu.row as UploadRow).task))"
+          >
+            <X :size="15" />
+            <span>取消上传</span>
+          </button>
+        </template>
+      </div>
+    </Teleport>
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   UploadCloud,
   Upload,
@@ -620,7 +737,7 @@ const customEnd = ref('')
 const sortBy = ref<'created_at' | 'size_bytes' | 'original_name'>('created_at')
 const sortOrder = ref<'desc' | 'asc'>('desc')
 
-const selectedFiles = ref<FileView[]>([])
+const selectedIds = ref<string[]>([])
 const activeMenuId = ref<string | null>(null)
 const fileInputRef = ref<HTMLInputElement | null>(null)
 const pendingTargetFolderId = ref<number | null>(null)
@@ -629,6 +746,18 @@ const pendingResumeTask = ref<UploadTask | null>(null)
 
 const detailModalOpen = ref(false)
 const detailTarget = ref<FileView | null>(null)
+
+const contextMenu = ref<{
+  visible: boolean
+  x: number
+  y: number
+  row: WorkspaceRow | null
+}>({
+  visible: false,
+  x: 0,
+  y: 0,
+  row: null,
+})
 
 const {
   tasks: uploadTasks,
@@ -686,23 +815,73 @@ const visibleUploadRows = computed<UploadRow[]>(() => {
 
 const tableItems = computed<WorkspaceRow[]>(() => [...visibleUploadRows.value, ...formalRows.value])
 
-const selectedIdSet = computed(() => new Set(selectedFiles.value.map((f) => f.id)))
+const selectedIdSet = computed(() => new Set(selectedIds.value))
 
-const tableSelection = computed<WorkspaceRow[]>({
-  get: () => formalRows.value.filter((r) => selectedIdSet.value.has(r.id)),
-  set: (rows: WorkspaceRow[]) => {
-    selectedFiles.value = rows
-      .filter((r): r is FormalRow => r.row_kind === 'file')
-      .map(({ row_kind: _rk, ...file }) => file)
+const selectedFiles = computed<FileView[]>(() =>
+  files.value.filter((f) => selectedIdSet.value.has(f.id)),
+)
+
+const tableSelection = computed<(string | WorkspaceRow)[]>({
+  get: () => selectedIds.value,
+  set: (keys: (string | WorkspaceRow)[]) => {
+    const formalIdSet = new Set(files.value.map((f) => f.id))
+    const uploadIdSet = new Set(visibleUploadRows.value.map((u) => u.id))
+    const normalizedKeys = keys
+      .map((k) => (typeof k === 'string' ? k : k?.id))
+      .filter((id): id is string => typeof id === 'string')
+
+    const hasUploadKey = normalizedKeys.some((id) => uploadIdSet.has(id))
+    const allFormalCurrentlySelected =
+      files.value.length > 0 && files.value.every((f) => selectedIdSet.value.has(f.id))
+
+    // Header "Select All" includes hidden upload row IDs; toggle all formal rows off when already all selected.
+    if (hasUploadKey && allFormalCurrentlySelected) {
+      selectedIds.value = []
+      return
+    }
+    selectedIds.value = Array.from(new Set(normalizedKeys.filter((id) => formalIdSet.has(id))))
   },
 })
 
 function rowBind(item: Record<string, any>): Record<string, string> {
+  const isContext = contextMenu.value.visible && contextMenu.value.row?.id === item.id
   if (item.row_kind === 'upload') {
-    return { class: 'trans-upload-row' }
+    return { class: isContext ? 'trans-upload-row trans-row-context' : 'trans-upload-row' }
   }
-  return {
-    class: selectedIdSet.value.has(item.id) ? 'trans-file-row trans-row-selected' : 'trans-file-row',
+  const classes = ['trans-file-row']
+  if (selectedIdSet.value.has(item.id)) classes.push('trans-row-selected')
+  if (isContext) classes.push('trans-row-context')
+  return { class: classes.join(' ') }
+}
+
+function onRowContextMenu(payload: { event: MouseEvent; item: Record<string, any> }) {
+  payload.event.preventDefault()
+  activeMenuId.value = null
+  const matched = tableItems.value.find((r) => r.id === payload.item.id)
+  if (!matched) return
+
+  const menuWidth = 198
+  const menuHeight = matched.row_kind === 'file' ? 240 : 120
+  const x = Math.max(8, Math.min(payload.event.clientX, window.innerWidth - menuWidth - 12))
+  const y = Math.max(8, Math.min(payload.event.clientY, window.innerHeight - menuHeight - 12))
+  contextMenu.value = { visible: true, x, y, row: matched }
+}
+
+function closeContextMenu() {
+  if (contextMenu.value.visible) {
+    contextMenu.value.visible = false
+    contextMenu.value.row = null
+  }
+}
+
+function runContextAction(fn: () => void) {
+  fn()
+  closeContextMenu()
+}
+
+function onGlobalKeydown(ev: KeyboardEvent) {
+  if (ev.key === 'Escape') {
+    closeContextMenu()
   }
 }
 
@@ -870,7 +1049,7 @@ async function loadFiles(targetPage = page.value) {
     })
     files.value = res.items
     total.value = res.total
-    selectedFiles.value = []
+    selectedIds.value = []
   } catch (err: any) {
     emit('notify', err?.message || '加载文件列表失败', 'danger')
   } finally {
@@ -977,7 +1156,16 @@ function isArchive(name: string): boolean {
 }
 
 onMounted(() => {
+  window.addEventListener('pointerdown', closeContextMenu)
+  window.addEventListener('scroll', closeContextMenu, true)
+  window.addEventListener('keydown', onGlobalKeydown)
   void loadFiles(1)
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('pointerdown', closeContextMenu)
+  window.removeEventListener('scroll', closeContextMenu, true)
+  window.removeEventListener('keydown', onGlobalKeydown)
 })
 
 defineExpose({ loadFiles })
@@ -1029,6 +1217,12 @@ defineExpose({ loadFiles })
   white-space: nowrap;
 }
 
+:deep(.va-data-table__table-td) {
+  padding-top: 10px;
+  padding-bottom: 10px;
+  vertical-align: middle;
+}
+
 .trans-name-cell {
   display: flex;
   align-items: center;
@@ -1042,11 +1236,15 @@ defineExpose({ loadFiles })
   align-items: center;
   gap: 8px;
   min-width: 0;
+  min-height: 28px;
   flex: 1;
 }
 
 .trans-file-name {
-  font-weight: 600;
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 1.55;
+  padding: 2px 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1080,6 +1278,62 @@ defineExpose({ loadFiles })
 
 :deep(.trans-row-selected) {
   background-color: rgba(44, 98, 214, 0.06);
+}
+
+:deep(.trans-row-context) {
+  background-color: rgba(44, 98, 214, 0.09);
+}
+
+.trans-context-menu {
+  position: fixed;
+  z-index: 2000;
+  min-width: 186px;
+  padding: 6px;
+  border-radius: 10px;
+  border: 1px solid var(--trans-border);
+  background: var(--trans-bg-surface);
+  box-shadow: 0 10px 28px rgba(41, 40, 36, 0.16);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.trans-context-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 8px 12px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--trans-text-primary);
+  font-size: 13px;
+  font-weight: 500;
+  text-align: left;
+  text-decoration: none;
+  cursor: pointer;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.trans-context-item:hover {
+  background-color: var(--trans-sidebar-hover);
+  color: var(--trans-primary);
+}
+
+.trans-context-item--danger {
+  color: var(--trans-danger);
+}
+
+.trans-context-item--danger:hover {
+  background-color: rgba(220, 38, 38, 0.1);
+  color: var(--trans-danger);
+}
+
+.trans-context-divider {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--trans-border);
 }
 
 :deep(.trans-file-row:hover) .trans-row-actions,

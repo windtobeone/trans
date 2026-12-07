@@ -124,13 +124,6 @@ async function runUploadTask(task: UploadTask) {
     }
     task.uploadedBytes = Math.min(file.size, baseBytes)
 
-    if (init.resumed && uploadedSet.size > 0) {
-      onNotifyHandler?.(
-        `检测到 "${file.name}" 已落盘 ${uploadedSet.size}/${init.total_chunks} 分片，已自动断点续传`,
-        'info',
-      )
-    }
-
     const pendingIndices: number[] = []
     for (let i = 0; i < init.total_chunks; i++) {
       if (!uploadedSet.has(i)) {
