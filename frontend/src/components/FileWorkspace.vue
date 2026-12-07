@@ -117,7 +117,7 @@
         </div>
       </div>
 
-      <!-- Search + ButtonToggle Time Filter + Sort -->
+      <!-- Search + ButtonToggle Time Filter -->
       <div style="display: flex; align-items: center; gap: 12px; flex-wrap: wrap;">
         <va-input
           v-model="searchQuery"
@@ -138,25 +138,6 @@
           size="small"
           border-color="primary"
         />
-
-        <div style="display: flex; align-items: center; gap: 6px;">
-          <va-select
-            v-model="sortBy"
-            :options="sortOptions"
-            value-by="value"
-            text-by="text"
-            style="width: 128px;"
-          />
-          <va-button
-            preset="secondary"
-            size="small"
-            :title="sortOrder === 'desc' ? '当前降序，点击切换升序' : '当前升序，点击切换降序'"
-            @click="sortOrder = sortOrder === 'desc' ? 'asc' : 'desc'"
-          >
-            <ArrowDownWideNarrow v-if="sortOrder === 'desc'" :size="16" />
-            <ArrowUpNarrowWide v-else :size="16" />
-          </va-button>
-        </div>
       </div>
 
       <!-- Custom Time Range Row -->
@@ -172,8 +153,8 @@
       </div>
     </va-card>
 
-    <!-- File List Card -->
-    <va-card class="trans-card" style="padding: 10px 16px 16px; flex: 1;">
+    <!-- Netdisk-style File List Card -->
+    <va-card class="trans-card" style="padding: 8px 16px 16px; flex: 1; overflow-x: auto;">
       <va-data-table
         v-model="tableSelection"
         :items="tableItems"
@@ -185,42 +166,213 @@
         items-track-by="id"
         no-data-html="<div style='padding:36px;color:var(--trans-text-secondary);'>暂无符合条件的文件</div>"
       >
-        <template #cell(original_name)="{ rowData }">
-          <div style="display: flex; align-items: center; gap: 8px; max-width: 360px;">
-            <UploadCloud
-              v-if="rowData.row_kind === 'upload'"
-              :size="16"
-              style="color: var(--trans-primary); flex-shrink: 0;"
-            />
-            <FileArchive v-else-if="isArchive(rowData.original_name)" :size="16" style="color: var(--trans-warning); flex-shrink: 0;" />
-            <FileText v-else :size="16" style="color: var(--trans-primary); flex-shrink: 0;" />
-            <span
-              style="font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;"
-              :title="rowData.original_name"
-            >
-              {{ rowData.original_name }}
+        <!-- Header Slots: Column Sorting & Selection Summary -->
+        <template #header(original_name)>
+          <div style="display: flex; align-items: center; gap: 12px;">
+            <button type="button" class="trans-sort-header" @click="toggleSort('original_name')">
+              <span>文件名</span>
+              <ArrowUp v-if="sortBy === 'original_name' && sortOrder === 'asc'" :size="13" class="trans-sort-active" />
+              <ArrowDown v-else-if="sortBy === 'original_name' && sortOrder === 'desc'" :size="13" class="trans-sort-active" />
+              <ArrowUpDown v-else :size="13" class="trans-sort-idle" />
+            </button>
+            <span v-if="selectedFiles.length > 0" class="trans-selection-pill">
+              已选中 {{ selectedFiles.length }} 个文件
             </span>
           </div>
         </template>
 
-        <template #cell(folder_name)="{ rowData }">
-          <va-chip size="small" :color="rowData.folder_visibility === 'public' ? 'success' : 'warning'" outline>
-            {{ rowData.folder_name }}
-          </va-chip>
+        <template #header(size_bytes)>
+          <button type="button" class="trans-sort-header" @click="toggleSort('size_bytes')">
+            <span>大小</span>
+            <ArrowUp v-if="sortBy === 'size_bytes' && sortOrder === 'asc'" :size="13" class="trans-sort-active" />
+            <ArrowDown v-else-if="sortBy === 'size_bytes' && sortOrder === 'desc'" :size="13" class="trans-sort-active" />
+            <ArrowUpDown v-else :size="13" class="trans-sort-idle" />
+          </button>
         </template>
 
+        <template #header(file_type)>
+          <span>{{ selectedFolderId === null ? '类型 · 目录' : '类型' }}</span>
+        </template>
+
+        <template #header(created_at)>
+          <button type="button" class="trans-sort-header" @click="toggleSort('created_at')">
+            <span>上传时间</span>
+            <ArrowUp v-if="sortBy === 'created_at' && sortOrder === 'asc'" :size="13" class="trans-sort-active" />
+            <ArrowDown v-else-if="sortBy === 'created_at' && sortOrder === 'desc'" :size="13" class="trans-sort-active" />
+            <ArrowUpDown v-else :size="13" class="trans-sort-idle" />
+          </button>
+        </template>
+
+        <!-- File Name + Inline Hover Actions -->
+        <template #cell(original_name)="{ rowData }">
+          <div class="trans-name-cell">
+            <div class="trans-name-main">
+              <UploadCloud
+                v-if="rowData.row_kind === 'upload'"
+                :size="17"
+                style="color: var(--trans-primary); flex-shrink: 0;"
+              />
+              <FileArchive v-else-if="isArchive(rowData.original_name)" :size="17" style="color: var(--trans-warning); flex-shrink: 0;" />
+              <FileText v-else :size="17" style="color: var(--trans-primary); flex-shrink: 0;" />
+
+              <span class="trans-file-name" :title="rowData.original_name">
+                {{ rowData.original_name }}
+              </span>
+
+              <span
+                v-if="rowData.row_kind === 'file'"
+                class="trans-integrity-icon"
+                :title="`${rowData.integrity_status === 'verified_full' ? '完整 SHA-256 校验通过' : '分片 SHA-256 校验通过'}\nSHA-256: ${rowData.sha256}`"
+              >
+                <ShieldCheck :size="14" />
+              </span>
+            </div>
+
+            <!-- Upload task inline controls -->
+            <div v-if="rowData.row_kind === 'upload'" class="trans-upload-actions">
+              <button
+                v-if="rowData.task.status === 'uploading'"
+                type="button"
+                class="trans-icon-btn"
+                title="暂停上传"
+                @click.stop="pauseTask(rowData.task)"
+              >
+                <Pause :size="15" />
+              </button>
+              <button
+                v-if="rowData.task.status === 'paused' || rowData.task.status === 'error'"
+                type="button"
+                class="trans-icon-btn trans-icon-btn--primary"
+                title="继续上传"
+                @click.stop="resumeLocalOrPick(rowData.task)"
+              >
+                <Play :size="15" />
+              </button>
+              <va-button
+                v-if="rowData.task.status === 'interrupted'"
+                size="small"
+                color="warning"
+                @click.stop="pickFileToResume(rowData.task)"
+              >
+                选择原文件续传
+              </va-button>
+              <button
+                v-if="rowData.task.status !== 'completing'"
+                type="button"
+                class="trans-icon-btn trans-icon-btn--danger"
+                title="取消并清理临时分片"
+                @click.stop="cancelTask(rowData.task)"
+              >
+                <X :size="15" />
+              </button>
+            </div>
+
+            <!-- Formal file hover/selected quick actions -->
+            <div
+              v-else
+              class="trans-row-actions"
+              :class="{ 'trans-row-actions--open': activeMenuId === rowData.id }"
+            >
+              <a
+                v-if="rowData.can_download"
+                :href="api.downloadUrl(rowData.id)"
+                class="trans-icon-btn"
+                title="下载文件（支持断点续传）"
+                @click.stop
+              >
+                <Download :size="15" />
+              </a>
+              <button
+                v-if="rowData.can_delete"
+                type="button"
+                class="trans-icon-btn trans-icon-btn--danger"
+                title="删除文件"
+                @click.stop="confirmSingleDelete(rowData)"
+              >
+                <Trash2 :size="15" />
+              </button>
+              <va-dropdown
+                placement="bottom-end"
+                @update:model-value="(open: boolean) => (activeMenuId = open ? rowData.id : null)"
+              >
+                <template #anchor>
+                  <button
+                    type="button"
+                    class="trans-icon-btn"
+                    title="更多操作"
+                    @click.stop
+                  >
+                    <MoreHorizontal :size="16" />
+                  </button>
+                </template>
+                <va-dropdown-content style="min-width: 168px; padding: 6px;">
+                  <div style="display: flex; flex-direction: column; gap: 2px;">
+                    <a
+                      v-if="rowData.can_download"
+                      :href="api.downloadUrl(rowData.id)"
+                      style="text-decoration: none;"
+                    >
+                      <va-button preset="plain" size="small" style="width: 100%; justify-content: flex-start;">
+                        <Download :size="14" style="margin-right: 8px;" /> 下载文件
+                      </va-button>
+                    </a>
+                    <va-button
+                      preset="plain"
+                      size="small"
+                      style="width: 100%; justify-content: flex-start;"
+                      @click="openDetailModal(rowData)"
+                    >
+                      <Info :size="14" style="margin-right: 8px;" /> 详细信息
+                    </va-button>
+                    <va-button
+                      preset="plain"
+                      size="small"
+                      style="width: 100%; justify-content: flex-start;"
+                      @click="copyValue(rowData.original_name, '文件名')"
+                    >
+                      <Copy :size="14" style="margin-right: 8px;" /> 复制文件名
+                    </va-button>
+                    <va-button
+                      preset="plain"
+                      size="small"
+                      style="width: 100%; justify-content: flex-start;"
+                      @click="copyValue(rowData.sha256, 'SHA-256 摘要')"
+                    >
+                      <ShieldCheck :size="14" style="margin-right: 8px;" /> 复制 SHA-256
+                    </va-button>
+                    <va-button
+                      v-if="rowData.can_delete"
+                      preset="plain"
+                      size="small"
+                      color="danger"
+                      style="width: 100%; justify-content: flex-start;"
+                      @click="confirmSingleDelete(rowData)"
+                    >
+                      <Trash2 :size="14" style="margin-right: 8px;" /> 删除文件
+                    </va-button>
+                  </div>
+                </va-dropdown-content>
+              </va-dropdown>
+            </div>
+          </div>
+        </template>
+
+        <!-- Size Column -->
         <template #cell(size_bytes)="{ rowData }">
-          <span v-if="rowData.row_kind === 'upload'" class="tabular-nums" style="white-space: nowrap;">
+          <span v-if="rowData.row_kind === 'upload'" class="tabular-nums" style="white-space: nowrap; font-size: 13px;">
             {{ formatBytes(rowData.uploaded_bytes) }} / {{ formatBytes(rowData.size_bytes) }}
           </span>
-          <span v-else class="tabular-nums">{{ formatBytes(rowData.size_bytes) }}</span>
+          <span v-else class="tabular-nums" style="white-space: nowrap; font-size: 13px;">
+            {{ formatBytes(rowData.size_bytes) }}
+          </span>
         </template>
 
-        <template #cell(integrity_status)="{ rowData }">
-          <div v-if="rowData.row_kind === 'upload'" style="min-width: 195px; max-width: 260px;">
+        <!-- Type / Inline Progress Column -->
+        <template #cell(file_type)="{ rowData }">
+          <div v-if="rowData.row_kind === 'upload'" style="min-width: 185px; max-width: 240px;">
             <div
               class="tabular-nums"
-              style="display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 12px; margin-bottom: 4px;"
+              style="display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; margin-bottom: 4px;"
             >
               <template v-if="rowData.task.status === 'uploading'">
                 <span style="color: var(--trans-primary); font-weight: 600;">
@@ -261,17 +413,21 @@
               size="small"
             />
           </div>
-          <va-chip
-            v-else
-            size="small"
-            color="success"
-            outline
-            :title="`SHA-256: ${rowData.sha256}`"
-          >
-            {{ rowData.integrity_status === 'verified_full' ? '完整校验' : '分片校验' }}
-          </va-chip>
+          <div v-else style="display: flex; align-items: center; gap: 6px; white-space: nowrap;">
+            <span style="font-size: 13px; color: var(--trans-text-secondary);">
+              {{ formatFileType(rowData.original_name) }}
+            </span>
+            <span
+              v-if="selectedFolderId === null"
+              class="trans-folder-tag"
+              :title="`所属目录：${rowData.folder_name}`"
+            >
+              {{ rowData.folder_name }}
+            </span>
+          </div>
         </template>
 
+        <!-- Created At / Chunk Progress Column -->
         <template #cell(created_at)="{ rowData }">
           <span v-if="rowData.row_kind === 'upload'" class="tabular-nums" style="color: var(--trans-text-secondary); font-size: 12px; white-space: nowrap;">
             <template v-if="rowData.task.totalChunks > 0">
@@ -281,72 +437,9 @@
               准备分片...
             </template>
           </span>
-          <span v-else class="tabular-nums" style="color: var(--trans-text-secondary); font-size: 13px;">
+          <span v-else class="tabular-nums" style="color: var(--trans-text-secondary); font-size: 13px; white-space: nowrap;">
             {{ formatTime(rowData.created_at) }}
           </span>
-        </template>
-
-        <template #cell(actions)="{ rowData }">
-          <div v-if="rowData.row_kind === 'upload'" style="display: flex; align-items: center; gap: 6px; justify-content: flex-end;">
-            <va-button
-              v-if="rowData.task.status === 'uploading'"
-              preset="secondary"
-              size="small"
-              title="暂停上传"
-              @click="pauseTask(rowData.task)"
-            >
-              <Pause :size="14" />
-            </va-button>
-            <va-button
-              v-if="rowData.task.status === 'paused' || rowData.task.status === 'error'"
-              preset="secondary"
-              size="small"
-              color="primary"
-              title="继续上传"
-              @click="resumeLocalOrPick(rowData.task)"
-            >
-              <Play :size="14" />
-            </va-button>
-            <va-button
-              v-if="rowData.task.status === 'interrupted'"
-              size="small"
-              color="warning"
-              @click="pickFileToResume(rowData.task)"
-            >
-              选择原文件续传
-            </va-button>
-            <va-button
-              v-if="rowData.task.status !== 'completing'"
-              preset="plain"
-              size="small"
-              color="danger"
-              title="取消并清理临时分片"
-              @click="cancelTask(rowData.task)"
-            >
-              <X :size="15" />
-            </va-button>
-          </div>
-          <div v-else style="display: flex; align-items: center; gap: 6px; justify-content: flex-end;">
-            <a
-              v-if="rowData.can_download"
-              :href="api.downloadUrl(rowData.id)"
-              style="text-decoration: none;"
-            >
-              <va-button preset="secondary" size="small" color="primary" title="下载文件（支持断点续传）">
-                <Download :size="14" style="margin-right: 4px;" /> 下载
-              </va-button>
-            </a>
-            <va-button
-              v-if="rowData.can_delete"
-              preset="plain"
-              size="small"
-              color="danger"
-              title="删除文件"
-              @click="confirmSingleDelete(rowData)"
-            >
-              <Trash2 :size="15" />
-            </va-button>
-          </div>
         </template>
       </va-data-table>
 
@@ -390,6 +483,81 @@
       @change="onResumeFilePicked"
     />
 
+    <!-- File Details Modal -->
+    <va-modal v-model="detailModalOpen" hide-default-actions size="small">
+      <template v-if="detailTarget">
+        <div style="display: flex; align-items: center; gap: 8px; margin-bottom: 14px;">
+          <Info :size="18" style="color: var(--trans-primary);" />
+          <h3 style="margin: 0; font-size: 17px; font-weight: 700;">文件详细信息</h3>
+        </div>
+
+        <div class="trans-detail-grid">
+          <div class="trans-detail-label">文件名</div>
+          <div class="trans-detail-value" style="font-weight: 600; word-break: break-all;">
+            {{ detailTarget.original_name }}
+          </div>
+
+          <div class="trans-detail-label">所属目录</div>
+          <div class="trans-detail-value">
+            <va-chip size="small" :color="detailTarget.folder_visibility === 'public' ? 'success' : 'warning'" outline>
+              {{ detailTarget.folder_name }}
+            </va-chip>
+          </div>
+
+          <div class="trans-detail-label">文件大小</div>
+          <div class="trans-detail-value tabular-nums">
+            {{ formatBytes(detailTarget.size_bytes) }}（{{ detailTarget.size_bytes.toLocaleString() }} 字节）
+          </div>
+
+          <div class="trans-detail-label">文件类型</div>
+          <div class="trans-detail-value">
+            {{ formatFileType(detailTarget.original_name) }} · {{ detailTarget.mime_type || 'application/octet-stream' }}
+          </div>
+
+          <div class="trans-detail-label">上传者</div>
+          <div class="trans-detail-value">{{ detailTarget.uploaded_by_name }}</div>
+
+          <div class="trans-detail-label">上传时间</div>
+          <div class="trans-detail-value tabular-nums">{{ formatTime(detailTarget.created_at) }}</div>
+
+          <div class="trans-detail-label">安全校验</div>
+          <div class="trans-detail-value">
+            <va-chip size="small" color="success" outline>
+              {{ detailTarget.integrity_status === 'verified_full' ? '完整校验' : '分片校验' }}
+            </va-chip>
+          </div>
+
+          <div class="trans-detail-label">SHA-256</div>
+          <div class="trans-detail-value">
+            <div style="display: flex; align-items: center; gap: 6px;">
+              <code class="trans-sha-code">{{ detailTarget.sha256 }}</code>
+              <va-button
+                preset="secondary"
+                size="small"
+                title="复制 SHA-256"
+                @click="copyValue(detailTarget.sha256, 'SHA-256 摘要')"
+              >
+                <Copy :size="13" />
+              </va-button>
+            </div>
+          </div>
+        </div>
+
+        <div style="display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px;">
+          <a
+            v-if="detailTarget.can_download"
+            :href="api.downloadUrl(detailTarget.id)"
+            style="text-decoration: none;"
+          >
+            <va-button color="primary" size="small">
+              <Download :size="14" style="margin-right: 4px;" /> 下载文件
+            </va-button>
+          </a>
+          <va-button preset="secondary" size="small" @click="detailModalOpen = false">关闭</va-button>
+        </div>
+      </template>
+    </va-modal>
+
     <!-- Delete confirmation modal -->
     <va-modal v-model="deleteModalOpen" hide-default-actions size="small">
       <h3 style="margin: 0 0 8px; font-size: 17px;">确认删除文件？</h3>
@@ -412,17 +580,22 @@ import {
   Download,
   Trash2,
   Search,
-  ArrowDownWideNarrow,
-  ArrowUpNarrowWide,
+  ArrowUpDown,
+  ArrowUp,
+  ArrowDown,
   FileText,
   FileArchive,
+  ShieldCheck,
+  MoreHorizontal,
+  Info,
+  Copy,
   Pause,
   Play,
   X,
 } from 'lucide-vue-next'
 import { api, type FileView, type FolderView } from '../api/client'
 import { useUploadManager, type UploadTask, type UploadTaskStatus } from '../composables/useUploadManager'
-import { formatBytes, formatDuration, formatSpeed, formatTime } from '../utils/format'
+import { formatBytes, formatDuration, formatFileType, formatSpeed, formatTime } from '../utils/format'
 
 const props = defineProps<{
   folders: FolderView[]
@@ -448,10 +621,14 @@ const sortBy = ref<'created_at' | 'size_bytes' | 'original_name'>('created_at')
 const sortOrder = ref<'desc' | 'asc'>('desc')
 
 const selectedFiles = ref<FileView[]>([])
+const activeMenuId = ref<string | null>(null)
 const fileInputRef = ref<HTMLInputElement | null>(null)
 const pendingTargetFolderId = ref<number | null>(null)
 const resumeInputRef = ref<HTMLInputElement | null>(null)
 const pendingResumeTask = ref<UploadTask | null>(null)
+
+const detailModalOpen = ref(false)
+const detailTarget = ref<FileView | null>(null)
 
 const {
   tasks: uploadTasks,
@@ -509,11 +686,10 @@ const visibleUploadRows = computed<UploadRow[]>(() => {
 
 const tableItems = computed<WorkspaceRow[]>(() => [...visibleUploadRows.value, ...formalRows.value])
 
+const selectedIdSet = computed(() => new Set(selectedFiles.value.map((f) => f.id)))
+
 const tableSelection = computed<WorkspaceRow[]>({
-  get: () => {
-    const selectedIds = new Set(selectedFiles.value.map((f) => f.id))
-    return formalRows.value.filter((r) => selectedIds.has(r.id))
-  },
+  get: () => formalRows.value.filter((r) => selectedIdSet.value.has(r.id)),
   set: (rows: WorkspaceRow[]) => {
     selectedFiles.value = rows
       .filter((r): r is FormalRow => r.row_kind === 'file')
@@ -522,7 +698,21 @@ const tableSelection = computed<WorkspaceRow[]>({
 })
 
 function rowBind(item: Record<string, any>): Record<string, string> {
-  return item.row_kind === 'upload' ? { class: 'trans-upload-row' } : {}
+  if (item.row_kind === 'upload') {
+    return { class: 'trans-upload-row' }
+  }
+  return {
+    class: selectedIdSet.value.has(item.id) ? 'trans-file-row trans-row-selected' : 'trans-file-row',
+  }
+}
+
+function toggleSort(field: 'created_at' | 'size_bytes' | 'original_name') {
+  if (sortBy.value === field) {
+    sortOrder.value = sortOrder.value === 'desc' ? 'asc' : 'desc'
+  } else {
+    sortBy.value = field
+    sortOrder.value = field === 'original_name' ? 'asc' : 'desc'
+  }
 }
 
 function uploadPct(t: UploadTask): number {
@@ -574,6 +764,31 @@ function onResumeFilePicked(ev: Event) {
   resumeTask(target, picked)
 }
 
+function openDetailModal(f: FileView) {
+  detailTarget.value = f
+  detailModalOpen.value = true
+}
+
+async function copyValue(value: string, label: string) {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(value)
+    } else {
+      const ta = document.createElement('textarea')
+      ta.value = value
+      ta.style.position = 'fixed'
+      ta.style.opacity = '0'
+      document.body.appendChild(ta)
+      ta.select()
+      document.execCommand('copy')
+      document.body.removeChild(ta)
+    }
+    emit('notify', `已复制${label}`, 'success')
+  } catch {
+    emit('notify', `复制${label}失败`, 'warning')
+  }
+}
+
 const dragCounter = ref(0)
 const dragActive = computed(() => dragCounter.value > 0)
 
@@ -590,24 +805,12 @@ const timePresetOptions = [
   { label: '自定义', value: 'custom' },
 ]
 
-const sortOptions = [
-  { text: '按时间', value: 'created_at' },
-  { text: '按大小', value: 'size_bytes' },
-  { text: '按文件名', value: 'original_name' },
+const columns = [
+  { key: 'original_name', label: '文件名' },
+  { key: 'size_bytes', label: '大小', width: '150px' },
+  { key: 'file_type', label: '类型', width: '210px' },
+  { key: 'created_at', label: '上传时间', width: '155px' },
 ]
-
-const columns = computed(() => {
-  const base = [
-    { key: 'original_name', label: '文件名' },
-    ...(props.selectedFolderId === null ? [{ key: 'folder_name', label: '所属目录' }] : []),
-    { key: 'size_bytes', label: '大小' },
-    { key: 'uploaded_by_name', label: '上传者' },
-    { key: 'integrity_status', label: '状态 / 校验' },
-    { key: 'created_at', label: '上传时间' },
-    { key: 'actions', label: '操作', align: 'right' as const },
-  ]
-  return base
-})
 
 const currentFolder = computed(() =>
   props.selectedFolderId == null ? null : props.folders.find((f) => f.id === props.selectedFolderId) || null,
@@ -790,6 +993,148 @@ defineExpose({ loadFiles })
   font-size: 13px;
 }
 
+.trans-sort-header {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+  user-select: none;
+}
+
+.trans-sort-header:hover {
+  color: var(--trans-primary);
+}
+
+.trans-sort-idle {
+  opacity: 0.4;
+}
+
+.trans-sort-active {
+  color: var(--trans-primary);
+}
+
+.trans-selection-pill {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--trans-primary);
+  background: var(--trans-sidebar-active);
+  padding: 2px 8px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+.trans-name-cell {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-width: 240px;
+}
+
+.trans-name-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+.trans-file-name {
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.trans-integrity-icon {
+  display: inline-flex;
+  align-items: center;
+  color: var(--trans-success);
+  opacity: 0.72;
+  flex-shrink: 0;
+}
+
+.trans-row-actions,
+.trans-upload-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.trans-row-actions {
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.12s ease;
+}
+
+:deep(.trans-file-row:hover) {
+  background-color: var(--trans-sidebar-hover);
+}
+
+:deep(.trans-row-selected) {
+  background-color: rgba(44, 98, 214, 0.06);
+}
+
+:deep(.trans-file-row:hover) .trans-row-actions,
+:deep(.trans-file-row:focus-within) .trans-row-actions,
+:deep(.trans-row-selected) .trans-row-actions,
+.trans-row-actions--open {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+@media (hover: none), (max-width: 768px) {
+  .trans-row-actions {
+    opacity: 1;
+    pointer-events: auto;
+  }
+}
+
+.trans-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 6px;
+  border: none;
+  background: transparent;
+  color: var(--trans-text-secondary);
+  cursor: pointer;
+  text-decoration: none;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.trans-icon-btn:hover {
+  background-color: rgba(44, 98, 214, 0.12);
+  color: var(--trans-primary);
+}
+
+.trans-icon-btn--primary {
+  color: var(--trans-primary);
+}
+
+.trans-icon-btn--danger:hover {
+  background-color: rgba(220, 38, 38, 0.12);
+  color: var(--trans-danger);
+}
+
+.trans-folder-tag {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--trans-border);
+  color: var(--trans-text-secondary);
+  background: var(--trans-bg-canvas);
+}
+
 :deep(.trans-upload-row) {
   background-color: rgba(44, 98, 214, 0.04);
 }
@@ -797,5 +1142,34 @@ defineExpose({ loadFiles })
 :deep(.trans-upload-row td:first-child .va-checkbox) {
   visibility: hidden;
   pointer-events: none;
+}
+
+.trans-detail-grid {
+  display: grid;
+  grid-template-columns: 76px 1fr;
+  gap: 10px 12px;
+  align-items: center;
+  font-size: 13px;
+}
+
+.trans-detail-label {
+  color: var(--trans-text-secondary);
+  font-weight: 500;
+}
+
+.trans-detail-value {
+  color: var(--trans-text-primary);
+  min-width: 0;
+}
+
+.trans-sha-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11px;
+  padding: 4px 6px;
+  border-radius: 6px;
+  background: var(--trans-bg-canvas);
+  border: 1px solid var(--trans-border);
+  word-break: break-all;
+  flex: 1;
 }
 </style>
