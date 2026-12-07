@@ -267,6 +267,18 @@
         </div>
       </div>
     </va-modal>
+
+    <!-- Unified Danger Confirmation Modal -->
+    <va-modal v-model="confirmModalOpen" hide-default-actions allow-body-scroll size="small">
+      <h3 style="margin: 0 0 8px; font-size: 17px;">{{ confirmTitle }}</h3>
+      <p style="margin: 0 0 18px; font-size: 13px; color: var(--trans-text-secondary);">
+        {{ confirmMessage }}
+      </p>
+      <div style="display: flex; justify-content: flex-end; gap: 8px;">
+        <va-button preset="secondary" @click="confirmModalOpen = false">取消</va-button>
+        <va-button color="danger" :loading="confirmLoading" @click="executeAdminConfirm">确认删除</va-button>
+      </div>
+    </va-modal>
   </div>
 </template>
 
@@ -318,6 +330,12 @@ const folderForm = reactive({
   description: '',
   visibility: 'private' as 'public' | 'private',
 })
+
+const confirmModalOpen = ref(false)
+const confirmLoading = ref(false)
+const confirmTitle = ref('')
+const confirmMessage = ref('')
+let pendingConfirmAction: (() => Promise<void>) | null = null
 
 const userColumns = [
   { key: 'username', label: '用户名' },
@@ -417,7 +435,6 @@ async function saveUser() {
         ...(userForm.password ? { password: userForm.password } : {}),
         permissions: normalizedPerms,
       })
-      emit('notify', '用户权限已更新', 'success')
     } else {
       await api.createUser({
         username: userForm.username,
@@ -425,7 +442,6 @@ async function saveUser() {
         is_active: true,
         permissions: normalizedPerms,
       })
-      emit('notify', '新用户已创建', 'success')
     }
     userModalOpen.value = false
     await loadUsers()
@@ -439,22 +455,41 @@ async function saveUser() {
 async function toggleUserActive(u: UserWithPerms) {
   try {
     await api.updateUser(u.id, { is_active: !u.is_active })
-    emit('notify', u.is_active ? '账号已禁用' : '账号已启用', 'success')
     await loadUsers()
   } catch (err: any) {
     emit('notify', err?.message || '操作失败', 'danger')
   }
 }
 
-async function removeUser(u: UserWithPerms) {
-  if (!window.confirm(`确定永久删除用户「${u.username}」吗？`)) return
+function openConfirmModal(title: string, message: string, action: () => Promise<void>) {
+  confirmTitle.value = title
+  confirmMessage.value = message
+  pendingConfirmAction = action
+  confirmModalOpen.value = true
+}
+
+async function executeAdminConfirm() {
+  if (!pendingConfirmAction || confirmLoading.value) return
+  confirmLoading.value = true
   try {
-    await api.deleteUser(u.id)
-    emit('notify', '用户已删除', 'success')
-    await loadUsers()
+    await pendingConfirmAction()
+    confirmModalOpen.value = false
   } catch (err: any) {
     emit('notify', err?.message || '删除失败', 'danger')
+  } finally {
+    confirmLoading.value = false
   }
+}
+
+function removeUser(u: UserWithPerms) {
+  openConfirmModal(
+    '确认删除用户？',
+    `即将永久删除账号「${u.username}」，其会话与未完成的临时分片也将被一并清理且不可恢复。`,
+    async () => {
+      await api.deleteUser(u.id)
+      await loadUsers()
+    },
+  )
 }
 
 function openCreateFolder() {
@@ -482,14 +517,12 @@ async function saveFolder() {
         description: folderForm.description,
         visibility: folderForm.visibility,
       })
-      emit('notify', '目录已更新', 'success')
     } else {
       await api.createFolder({
         name: folderForm.name,
         description: folderForm.description,
         visibility: folderForm.visibility,
       })
-      emit('notify', '目录已创建', 'success')
     }
     folderModalOpen.value = false
     emit('refresh-folders')
@@ -500,19 +533,15 @@ async function saveFolder() {
   }
 }
 
-async function removeFolder(f: FolderView) {
+function removeFolder(f: FolderView) {
   const force = f.file_count > 0
   const msg = force
-    ? `目录「${f.name}」包含 ${f.file_count} 个文件，确认强制删除目录及全部文件吗？`
+    ? `目录「${f.name}」包含 ${f.file_count} 个文件，确认强制删除该目录及其全部物理文件吗？此操作不可恢复。`
     : `确认删除空目录「${f.name}」吗？`
-  if (!window.confirm(msg)) return
-  try {
+  openConfirmModal('确认删除目录？', msg, async () => {
     await api.deleteFolder(f.id, force)
-    emit('notify', '目录已删除', 'success')
     emit('refresh-folders')
-  } catch (err: any) {
-    emit('notify', err?.message || '删除失败', 'danger')
-  }
+  })
 }
 
 async function runGC(allStale: boolean) {
@@ -531,7 +560,6 @@ async function runGC(allStale: boolean) {
 async function abortUploadSession(uploadId: string) {
   try {
     await api.cancelUpload(uploadId)
-    emit('notify', '分片会话已清理', 'success')
     await loadStorageAndActive()
   } catch (err: any) {
     emit('notify', err?.message || '清理失败', 'danger')

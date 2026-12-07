@@ -1123,7 +1123,6 @@ async function executeRename() {
   try {
     await api.updateFile(renameTarget.value.id, { original_name: trimmed })
     renameModalOpen.value = false
-    emit('notify', '文件已重命名', 'success')
     await loadFiles(page.value, true)
   } catch (err: any) {
     emit('notify', err?.message || '重命名失败', 'danger')
@@ -1154,7 +1153,6 @@ async function executeMove() {
       )
     }
     moveModalOpen.value = false
-    emit('notify', '文件已移动', 'success')
     emit('refresh-folders')
     await loadFiles(page.value, true)
   } catch (err: any) {
@@ -1402,7 +1400,6 @@ async function executeDelete() {
       await api.batchDeleteFiles(deleteIds.value)
     }
     deleteModalOpen.value = false
-    emit('notify', '文件已删除', 'success')
     emit('refresh-folders')
     await loadFiles(page.value, true)
   } catch (err: any) {

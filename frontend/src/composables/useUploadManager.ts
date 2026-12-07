@@ -209,7 +209,6 @@ async function runUploadTask(task: UploadTask) {
     task.etaSeconds = 0
 
     await api.completeUpload(init.upload_id)
-    onNotifyHandler?.(`"${file.name}" 上传并校验完成`, 'success')
 
     if (onCompletedHandler) {
       await onCompletedHandler(task)

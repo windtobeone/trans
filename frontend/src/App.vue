@@ -71,7 +71,7 @@ import LoginModal from './components/LoginModal.vue'
 import AdminConsole from './components/AdminConsole.vue'
 
 const { applyPreset } = useColors()
-const { init: initToast } = useToast()
+const { init: initToast, closeAll: closeAllToasts } = useToast()
 
 type ActiveView = 'files' | 'admin-users' | 'admin-folders' | 'admin-storage'
 const ADMIN_VIEWS = new Set<ActiveView>(['admin-users', 'admin-folders', 'admin-storage'])
@@ -138,11 +138,12 @@ function onResize() {
 }
 
 function notify(message: string, color = 'info') {
+  closeAllToasts()
   initToast({
     message,
     color,
-    duration: 3200,
-    position: 'top-right',
+    duration: color === 'danger' ? 3000 : 1800,
+    position: 'top-center',
   })
 }
 
@@ -265,7 +266,6 @@ function onAdminStorageRefreshed(usage: DiskUsage) {
 async function onAuthSuccess(loggedUser?: UserInfo) {
   if (authModalMode.value === 'login' && loggedUser) {
     user.value = loggedUser
-    notify(`欢迎回来，${loggedUser.username}`, 'success')
     await refreshFolders()
     await refreshAdminStorage()
     await workspaceRef.value?.loadFiles(1)
@@ -285,7 +285,6 @@ async function handleLogout() {
   clearAllOnLogout()
   await refreshFolders()
   await workspaceRef.value?.loadFiles(1)
-  notify('已退出登录', 'info')
 }
 
 function handleUploadFiles(fileList: FileList, folderId: number, folderName: string) {
