@@ -2,6 +2,7 @@
   <va-modal
     :model-value="modelValue"
     hide-default-actions
+    allow-body-scroll
     size="small"
     @update:model-value="$emit('update:modelValue', $event)"
   >

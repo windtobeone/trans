@@ -168,6 +168,7 @@
         :items="tableItems"
         :columns="columns"
         :loading="loading"
+        :animated="false"
         :row-bind="rowBind"
         selectable
         select-mode="multiple"
@@ -467,26 +468,27 @@
 
       <!-- Pagination -->
       <div
-        v-if="total > 0"
-        style="display: flex; justify-content: space-between; align-items: center; margin-top: 14px; flex-wrap: wrap; gap: 10px;"
+        style="display: flex; justify-content: space-between; align-items: center; margin-top: 14px; min-height: 36px; flex-wrap: wrap; gap: 10px;"
       >
-        <div class="tabular-nums" style="font-size: 13px; color: var(--trans-text-secondary);">
-          共 {{ total }} 个文件 · 第 {{ page }} / {{ totalPages }} 页
-        </div>
-        <div style="display: flex; align-items: center; gap: 10px;">
-          <va-select
-            v-model="pageSize"
-            :options="[20, 50, 100]"
-            style="width: 84px;"
-          />
-          <va-pagination
-            v-model="page"
-            :pages="totalPages"
-            :visible-pages="5"
-            buttons-preset="secondary"
-            color="primary"
-          />
-        </div>
+        <template v-if="total > 0">
+          <div class="tabular-nums" style="font-size: 13px; color: var(--trans-text-secondary);">
+            共 {{ total }} 个文件 · 第 {{ page }} / {{ totalPages }} 页
+          </div>
+          <div style="display: flex; align-items: center; gap: 10px;">
+            <va-select
+              v-model="pageSize"
+              :options="[20, 50, 100]"
+              style="width: 84px;"
+            />
+            <va-pagination
+              v-model="page"
+              :pages="totalPages"
+              :visible-pages="5"
+              buttons-preset="secondary"
+              color="primary"
+            />
+          </div>
+        </template>
       </div>
     </va-card>
 
@@ -506,7 +508,7 @@
     />
 
     <!-- File Details Modal -->
-    <va-modal v-model="detailModalOpen" hide-default-actions size="small">
+    <va-modal v-model="detailModalOpen" hide-default-actions allow-body-scroll size="small">
       <template v-if="detailTarget">
         <div style="display: flex; align-items: center; gap: 8px; margin-bottom: 14px;">
           <Info :size="18" style="color: var(--trans-primary);" />
@@ -581,7 +583,7 @@
     </va-modal>
 
     <!-- Rename Modal -->
-    <va-modal v-model="renameModalOpen" hide-default-actions size="small">
+    <va-modal v-model="renameModalOpen" hide-default-actions allow-body-scroll size="small">
       <div style="display: flex; align-items: center; gap: 8px; margin-bottom: 12px;">
         <Pencil :size="17" style="color: var(--trans-primary);" />
         <h3 style="margin: 0; font-size: 17px; font-weight: 700;">重命名文件</h3>
@@ -604,7 +606,7 @@
     </va-modal>
 
     <!-- Move File(s) Modal -->
-    <va-modal v-model="moveModalOpen" hide-default-actions size="small">
+    <va-modal v-model="moveModalOpen" hide-default-actions allow-body-scroll size="small">
       <div style="display: flex; align-items: center; gap: 8px; margin-bottom: 10px;">
         <FolderInput :size="17" style="color: var(--trans-primary);" />
         <h3 style="margin: 0; font-size: 17px; font-weight: 700;">
@@ -650,7 +652,7 @@
     </va-modal>
 
     <!-- Delete confirmation modal -->
-    <va-modal v-model="deleteModalOpen" hide-default-actions size="small">
+    <va-modal v-model="deleteModalOpen" hide-default-actions allow-body-scroll size="small">
       <h3 style="margin: 0 0 8px; font-size: 17px;">确认删除文件？</h3>
       <p style="margin: 0 0 18px; font-size: 13px; color: var(--trans-text-secondary);">
         {{ deleteTargetLabel }} 删除后物理文件将被立即清理且不可恢复。
@@ -1125,7 +1127,7 @@ async function executeRename() {
     await api.updateFile(renameTarget.value.id, { original_name: trimmed })
     renameModalOpen.value = false
     emit('notify', '文件已重命名', 'success')
-    await loadFiles(page.value)
+    await loadFiles(page.value, true)
   } catch (err: any) {
     emit('notify', err?.message || '重命名失败', 'danger')
   } finally {
@@ -1157,7 +1159,7 @@ async function executeMove() {
     moveModalOpen.value = false
     emit('notify', '文件已移动', 'success')
     emit('refresh-folders')
-    await loadFiles(page.value)
+    await loadFiles(page.value, true)
   } catch (err: any) {
     emit('notify', err?.message || '移动失败', 'danger')
   } finally {
@@ -1255,8 +1257,10 @@ function computeTimeBounds(): { start_time: number | null; end_time: number | nu
   return { start_time: null, end_time: null }
 }
 
-async function loadFiles(targetPage = page.value) {
-  loading.value = true
+async function loadFiles(targetPage = page.value, silent = false) {
+  if (!silent) {
+    loading.value = true
+  }
   page.value = targetPage
   try {
     const bounds = computeTimeBounds()
@@ -1270,13 +1274,19 @@ async function loadFiles(targetPage = page.value) {
       page: page.value,
       page_size: pageSize.value,
     })
+    if (res.items.length === 0 && targetPage > 1) {
+      await loadFiles(targetPage - 1, silent)
+      return
+    }
     files.value = res.items
     total.value = res.total
     selectedIds.value = []
   } catch (err: any) {
     emit('notify', err?.message || '加载文件列表失败', 'danger')
   } finally {
-    loading.value = false
+    if (!silent) {
+      loading.value = false
+    }
   }
 }
 
@@ -1366,7 +1376,7 @@ async function executeDelete() {
     deleteModalOpen.value = false
     emit('notify', '文件已删除', 'success')
     emit('refresh-folders')
-    await loadFiles(page.value)
+    await loadFiles(page.value, true)
   } catch (err: any) {
     emit('notify', err?.message || '删除失败', 'danger')
   } finally {

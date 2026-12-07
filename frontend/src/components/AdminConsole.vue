@@ -182,7 +182,7 @@
     </va-card>
 
     <!-- User Modal -->
-    <va-modal v-model="userModalOpen" hide-default-actions size="medium">
+    <va-modal v-model="userModalOpen" hide-default-actions allow-body-scroll size="medium">
       <h3 style="margin: 0 0 12px; font-size: 17px;">{{ editingUser ? `编辑用户：${editingUser.username}` : '新建普通用户' }}</h3>
       <div style="display: flex; flex-direction: column; gap: 14px;">
         <va-input
@@ -204,10 +204,29 @@
               :key="fp.folder_id"
               style="display: flex; align-items: center; justify-content: space-between; padding: 8px 10px; border: 1px solid var(--trans-border); border-radius: 8px;"
             >
-              <span style="font-size: 13px; font-weight: 600;">{{ fp.folder_name }}</span>
-              <div style="display: flex; gap: 14px;">
-                <label style="display: flex; align-items: center; gap: 4px; font-size: 12px; cursor: pointer;">
-                  <input v-model="fp.can_download" type="checkbox" /> 下载
+              <div style="display: flex; align-items: center; gap: 6px; min-width: 0;">
+                <span style="font-size: 13px; font-weight: 600;">{{ fp.folder_name }}</span>
+                <va-chip v-if="isPublicFolder(fp.folder_id)" size="small" color="success" outline>
+                  公开 · 默认可下载
+                </va-chip>
+              </div>
+              <div style="display: flex; gap: 14px; flex-shrink: 0;">
+                <label
+                  :style="{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '4px',
+                    fontSize: '12px',
+                    cursor: isPublicFolder(fp.folder_id) ? 'not-allowed' : 'pointer',
+                    opacity: isPublicFolder(fp.folder_id) ? 0.65 : 1,
+                  }"
+                  :title="isPublicFolder(fp.folder_id) ? '公开目录默认对所有用户开放下载，不可取消' : ''"
+                >
+                  <input
+                    v-model="fp.can_download"
+                    type="checkbox"
+                    :disabled="isPublicFolder(fp.folder_id)"
+                  /> 下载
                 </label>
                 <label style="display: flex; align-items: center; gap: 4px; font-size: 12px; cursor: pointer;">
                   <input v-model="fp.can_upload" type="checkbox" @change="fp.can_upload && (fp.can_download = true)" /> 上传
@@ -227,7 +246,7 @@
     </va-modal>
 
     <!-- Folder Modal -->
-    <va-modal v-model="folderModalOpen" hide-default-actions size="small">
+    <va-modal v-model="folderModalOpen" hide-default-actions allow-body-scroll size="small">
       <h3 style="margin: 0 0 12px; font-size: 17px;">{{ editingFolder ? '编辑目录' : '新建目录' }}</h3>
       <div style="display: flex; flex-direction: column; gap: 14px;">
         <va-input v-model="folderForm.name" label="目录名称" placeholder="例如: 研发镜像库" />
@@ -348,14 +367,19 @@ async function loadStorageAndActive() {
   }
 }
 
+function isPublicFolder(folderId: number): boolean {
+  return props.folders.some((f) => f.id === folderId && f.visibility === 'public')
+}
+
 function buildPermMatrix(existing: FolderPermInput[]): FolderPermInput[] {
   const map = new Map(existing.map((p) => [p.folder_id, p]))
   return props.folders.map((f) => {
     const hit = map.get(f.id)
+    const isPub = f.visibility === 'public'
     return {
       folder_id: f.id,
       folder_name: f.name,
-      can_download: hit?.can_download ?? false,
+      can_download: isPub ? true : (hit?.can_download ?? false),
       can_upload: hit?.can_upload ?? false,
       can_delete: hit?.can_delete ?? false,
     }
@@ -380,11 +404,18 @@ function openEditUser(u: UserWithPerms) {
 
 async function saveUser() {
   savingUser.value = true
+  const normalizedPerms = userForm.permissions.map((p) => {
+    const isPub = isPublicFolder(p.folder_id)
+    return {
+      ...p,
+      can_download: isPub ? p.can_upload || p.can_delete : p.can_download,
+    }
+  })
   try {
     if (editingUser.value) {
       await api.updateUser(editingUser.value.id, {
         ...(userForm.password ? { password: userForm.password } : {}),
-        permissions: userForm.permissions,
+        permissions: normalizedPerms,
       })
       emit('notify', '用户权限已更新', 'success')
     } else {
@@ -392,7 +423,7 @@ async function saveUser() {
         username: userForm.username,
         password: userForm.password,
         is_active: true,
-        permissions: userForm.permissions,
+        permissions: normalizedPerms,
       })
       emit('notify', '新用户已创建', 'success')
     }

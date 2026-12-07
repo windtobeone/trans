@@ -30,6 +30,10 @@ html.trans-dark {
   --trans-danger: #f87171;
 }
 
+html {
+  scrollbar-gutter: stable;
+}
+
 html,
 body,
 #app {
