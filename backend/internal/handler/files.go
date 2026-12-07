@@ -40,6 +40,16 @@ type fileIDsReq struct {
 	FileIDs []string `json:"file_ids"`
 }
 
+type updateFileReq struct {
+	OriginalName *string `json:"original_name"`
+	FolderID     *int64  `json:"folder_id"`
+}
+
+type batchMoveReq struct {
+	FileIDs        []string `json:"file_ids"`
+	TargetFolderID int64    `json:"target_folder_id"`
+}
+
 // ListFiles queries files across visible folders with fuzzy name search, time range, sorting, and pagination.
 func (a *App) ListFiles(w http.ResponseWriter, r *http.Request) {
 	u := middleware.UserFromContext(r.Context())
@@ -460,6 +470,238 @@ func (a *App) BatchDelete(w http.ResponseWriter, r *http.Request) {
 		a.Storage.RemoveFinalFile(t.storageKey)
 	}
 	middleware.WriteJSON(w, http.StatusOK, map[string]any{"deleted_count": len(targets)})
+}
+
+// UpdateFile renames and/or moves a single file without touching the physical UUID blob.
+func (a *App) UpdateFile(w http.ResponseWriter, r *http.Request) {
+	u := middleware.UserFromContext(r.Context())
+	fileID := r.PathValue("id")
+	if fileID == "" {
+		middleware.WriteError(w, http.StatusBadRequest, "INVALID_ID", "无效的文件 ID")
+		return
+	}
+
+	var req updateFileReq
+	if err := decodeJSON(r, &req); err != nil {
+		middleware.WriteError(w, http.StatusBadRequest, "INVALID_REQUEST", "请求参数格式错误")
+		return
+	}
+	if req.OriginalName == nil && req.FolderID == nil {
+		middleware.WriteError(w, http.StatusBadRequest, "INVALID_REQUEST", "请至少指定新的文件名或目标目录")
+		return
+	}
+
+	var curFolderID int64
+	var curName, curMime string
+	err := a.DB.QueryRow(
+		`SELECT folder_id, original_name, mime_type FROM files WHERE id = ?`,
+		fileID,
+	).Scan(&curFolderID, &curName, &curMime)
+	if errors.Is(err, sql.ErrNoRows) {
+		middleware.WriteError(w, http.StatusNotFound, "NOT_FOUND", "文件不存在")
+		return
+	}
+	if err != nil {
+		middleware.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "查询文件失败")
+		return
+	}
+
+	visible, perm, err := auth.EffectiveFolderPerm(a.DB, u, curFolderID)
+	if err != nil {
+		middleware.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "权限校验失败")
+		return
+	}
+	if !visible || !perm.CanDelete {
+		middleware.WriteError(w, http.StatusForbidden, "FORBIDDEN", "无权修改或移动该文件")
+		return
+	}
+
+	newName := curName
+	newMime := curMime
+	if req.OriginalName != nil {
+		validated, verr := validateRenameFilename(*req.OriginalName)
+		if verr != nil {
+			middleware.WriteError(w, http.StatusBadRequest, "INVALID_FILENAME", verr.Error())
+			return
+		}
+		newName = validated
+		newMime = mime.TypeByExtension(filepath.Ext(newName))
+		if newMime == "" {
+			newMime = "application/octet-stream"
+		}
+	}
+
+	newFolderID := curFolderID
+	if req.FolderID != nil {
+		if *req.FolderID <= 0 {
+			middleware.WriteError(w, http.StatusBadRequest, "INVALID_FOLDER_ID", "无效的目标目录 ID")
+			return
+		}
+		if *req.FolderID != curFolderID {
+			if status, code, msg := a.checkFolderUploadTarget(u, *req.FolderID); status != 0 {
+				middleware.WriteError(w, status, code, msg)
+				return
+			}
+			newFolderID = *req.FolderID
+		}
+	}
+
+	if _, err := a.DB.Exec(
+		`UPDATE files SET folder_id = ?, original_name = ?, mime_type = ? WHERE id = ?`,
+		newFolderID, newName, newMime, fileID,
+	); err != nil {
+		middleware.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "更新文件信息失败")
+		return
+	}
+
+	fv, err := a.loadFileView(u, fileID)
+	if err != nil {
+		middleware.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "读取更新后的文件信息失败")
+		return
+	}
+	middleware.WriteJSON(w, http.StatusOK, fv)
+}
+
+// BatchMove moves multiple authorized files to a target uploadable folder inside one transaction.
+func (a *App) BatchMove(w http.ResponseWriter, r *http.Request) {
+	u := middleware.UserFromContext(r.Context())
+	var req batchMoveReq
+	if err := decodeJSON(r, &req); err != nil || len(req.FileIDs) == 0 || req.TargetFolderID <= 0 {
+		middleware.WriteError(w, http.StatusBadRequest, "INVALID_REQUEST", "请提供文件 ID 列表和有效的目标目录")
+		return
+	}
+	if len(req.FileIDs) > 200 {
+		middleware.WriteError(w, http.StatusBadRequest, "TOO_MANY_FILES", "单次批量移动最多支持 200 个文件")
+		return
+	}
+
+	if status, code, msg := a.checkFolderUploadTarget(u, req.TargetFolderID); status != 0 {
+		middleware.WriteError(w, status, code, msg)
+		return
+	}
+
+	seen := make(map[string]struct{}, len(req.FileIDs))
+	var moveIDs []string
+	for _, rawID := range req.FileIDs {
+		id := strings.TrimSpace(rawID)
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+
+		var srcFolderID int64
+		err := a.DB.QueryRow(`SELECT folder_id FROM files WHERE id = ?`, id).Scan(&srcFolderID)
+		if errors.Is(err, sql.ErrNoRows) {
+			middleware.WriteError(w, http.StatusNotFound, "NOT_FOUND", "部分文件不存在")
+			return
+		}
+		if err != nil {
+			middleware.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "查询文件失败")
+			return
+		}
+
+		visible, perm, err := auth.EffectiveFolderPerm(a.DB, u, srcFolderID)
+		if err != nil {
+			middleware.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "权限校验失败")
+			return
+		}
+		if !visible || !perm.CanDelete {
+			middleware.WriteError(w, http.StatusForbidden, "FORBIDDEN", "包含无权移动的文件")
+			return
+		}
+		if srcFolderID != req.TargetFolderID {
+			moveIDs = append(moveIDs, id)
+		}
+	}
+
+	if len(moveIDs) == 0 {
+		middleware.WriteJSON(w, http.StatusOK, map[string]any{"moved_count": 0})
+		return
+	}
+
+	tx, err := a.DB.Begin()
+	if err != nil {
+		middleware.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "开启事务失败")
+		return
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	for _, id := range moveIDs {
+		if _, err := tx.Exec(`UPDATE files SET folder_id = ? WHERE id = ?`, req.TargetFolderID, id); err != nil {
+			middleware.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "批量移动失败")
+			return
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		middleware.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "提交移动事务失败")
+		return
+	}
+
+	middleware.WriteJSON(w, http.StatusOK, map[string]any{"moved_count": len(moveIDs)})
+}
+
+func (a *App) checkFolderUploadTarget(u *auth.User, folderID int64) (int, string, string) {
+	var exists int
+	err := a.DB.QueryRow(`SELECT 1 FROM folders WHERE id = ?`, folderID).Scan(&exists)
+	if errors.Is(err, sql.ErrNoRows) {
+		return http.StatusNotFound, "FOLDER_NOT_FOUND", "目标目录不存在"
+	}
+	if err != nil {
+		return http.StatusInternalServerError, "DB_ERROR", "查询目标目录失败"
+	}
+	visible, perm, err := auth.EffectiveFolderPerm(a.DB, u, folderID)
+	if err != nil {
+		return http.StatusInternalServerError, "DB_ERROR", "权限校验失败"
+	}
+	if !visible || !perm.CanUpload {
+		return http.StatusForbidden, "FORBIDDEN", "无权向目标目录写入文件"
+	}
+	return 0, "", ""
+}
+
+func (a *App) loadFileView(u *auth.User, fileID string) (*FileView, error) {
+	var fv FileView
+	err := a.DB.QueryRow(`
+		SELECT fi.id, fi.folder_id, fo.name, fo.visibility, fi.original_name,
+		       fi.size_bytes, fi.mime_type, fi.sha256, fi.integrity_status,
+		       fi.uploaded_by_name, fi.created_at
+		FROM files fi
+		JOIN folders fo ON fo.id = fi.folder_id
+		WHERE fi.id = ?
+	`, fileID).Scan(
+		&fv.ID, &fv.FolderID, &fv.FolderName, &fv.FolderVisibility, &fv.OriginalName,
+		&fv.SizeBytes, &fv.MimeType, &fv.SHA256, &fv.IntegrityStatus,
+		&fv.UploadedByName, &fv.CreatedAt,
+	)
+	if err != nil {
+		return nil, err
+	}
+	_, perm, err := auth.EffectiveFolderPerm(a.DB, u, fv.FolderID)
+	if err == nil {
+		fv.CanDownload = perm.CanDownload
+		fv.CanDelete = perm.CanDelete
+	}
+	return &fv, nil
+}
+
+func validateRenameFilename(raw string) (string, error) {
+	cleaned := strings.ReplaceAll(raw, "\x00", "")
+	cleaned = strings.ReplaceAll(cleaned, "\r", "")
+	cleaned = strings.ReplaceAll(cleaned, "\n", "")
+	cleaned = strings.TrimSpace(cleaned)
+	if cleaned == "" || cleaned == "." || cleaned == ".." {
+		return "", errors.New("文件名不能为空")
+	}
+	if strings.ContainsAny(cleaned, `/\`) {
+		return "", errors.New("文件名不能包含路径分隔符")
+	}
+	if len([]rune(cleaned)) > 255 {
+		return "", errors.New("文件名长度不能超过 255 个字符")
+	}
+	return storage.SanitizeFilename(cleaned), nil
 }
 
 func parseBatchIDs(r *http.Request) ([]string, error) {

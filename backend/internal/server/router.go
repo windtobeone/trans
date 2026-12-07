@@ -30,6 +30,8 @@ func NewRouter(app *handler.App) http.Handler {
 	mux.HandleFunc("GET /api/files", app.ListFiles)
 	mux.HandleFunc("GET /api/files/{id}/download", app.DownloadFile)
 	mux.HandleFunc("POST /api/files/batch-download", app.BatchDownload)
+	mux.HandleFunc("PATCH /api/files/{id}", middleware.RequireAuth(app.UpdateFile))
+	mux.HandleFunc("POST /api/files/batch-move", middleware.RequireAuth(app.BatchMove))
 	mux.HandleFunc("DELETE /api/files/{id}", middleware.RequireAuth(app.DeleteFile))
 	mux.HandleFunc("POST /api/files/batch-delete", middleware.RequireAuth(app.BatchDelete))
 

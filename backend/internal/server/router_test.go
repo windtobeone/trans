@@ -321,11 +321,136 @@ func TestPermissionsAndPowerLossResumeAndRangeAndSearch(t *testing.T) {
 		t.Fatalf("invalid batch zip: err=%v files=%d", err, len(zr.File))
 	}
 
-	// 8. Alice CANNOT delete (can_delete=false), Super Admin CAN delete
+	// 8. Alice CANNOT delete/rename/move without can_delete; test rename & move permissions
 	aliceDel := doJSON(t, h, "DELETE", "/api/files/"+fileID, nil, aliceCookies)
 	if aliceDel.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 when alice deletes without can_delete, got %d", aliceDel.Code)
 	}
+	aliceRenameForbidden := doJSON(t, h, "PATCH", "/api/files/"+fileID, map[string]any{
+		"original_name": "renamed.txt",
+	}, aliceCookies)
+	if aliceRenameForbidden.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when alice renames without can_delete, got %d", aliceRenameForbidden.Code)
+	}
+
+	// Super admin rejects invalid filenames (traversal / empty)
+	badRename := doJSON(t, h, "PATCH", "/api/files/"+fileID, map[string]any{
+		"original_name": "../evil.txt",
+	}, adminCookies)
+	if badRename.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on path separator in rename, got %d", badRename.Code)
+	}
+
+	// Super admin renames file -> updates original_name & mime_type without changing content
+	okRename := doJSON(t, h, "PATCH", "/api/files/"+fileID, map[string]any{
+		"original_name": "固件说明.txt",
+	}, adminCookies)
+	if okRename.Code != http.StatusOK {
+		t.Fatalf("expected 200 on admin rename, got %d %s", okRename.Code, okRename.Body.String())
+	}
+	var renamedResp struct {
+		Data handler.FileView `json:"data"`
+	}
+	_ = json.Unmarshal(okRename.Body.Bytes(), &renamedResp)
+	if renamedResp.Data.OriginalName != "固件说明.txt" || !strings.HasPrefix(renamedResp.Data.MimeType, "text/plain") {
+		t.Fatalf("unexpected renamed FileView: %+v", renamedResp.Data)
+	}
+
+	// Grant Alice can_delete on 研发制品, but NOT can_upload on publicFolder -> move must fail 403
+	var usersResp struct {
+		Data []struct {
+			ID       int64  `json:"id"`
+			Username string `json:"username"`
+		} `json:"data"`
+	}
+	usersListRec := doJSON(t, h, "GET", "/api/admin/users", nil, adminCookies)
+	_ = json.Unmarshal(usersListRec.Body.Bytes(), &usersResp)
+	var aliceID int64
+	for _, usr := range usersResp.Data {
+		if usr.Username == "alice" {
+			aliceID = usr.ID
+			break
+		}
+	}
+	if aliceID == 0 {
+		t.Fatalf("alice user id not found")
+	}
+
+	patchAlicePerm := doJSON(t, h, "PATCH", fmt.Sprintf("/api/admin/users/%d", aliceID), map[string]any{
+		"permissions": []map[string]any{
+			{
+				"folder_id":    rdFolderID,
+				"can_download": true,
+				"can_upload":   true,
+				"can_delete":   true,
+			},
+		},
+	}, adminCookies)
+	if patchAlicePerm.Code != http.StatusOK {
+		t.Fatalf("patch alice perms failed: %d %s", patchAlicePerm.Code, patchAlicePerm.Body.String())
+	}
+
+	aliceMoveForbidden := doJSON(t, h, "PATCH", "/api/files/"+fileID, map[string]any{
+		"folder_id": publicFolderID,
+	}, aliceCookies)
+	if aliceMoveForbidden.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when moving to folder without can_upload, got %d", aliceMoveForbidden.Code)
+	}
+
+	// Super admin moves file to public folder via PATCH, then batch-moves back to 研发制品
+	adminMove := doJSON(t, h, "PATCH", "/api/files/"+fileID, map[string]any{
+		"folder_id": publicFolderID,
+	}, adminCookies)
+	if adminMove.Code != http.StatusOK {
+		t.Fatalf("expected 200 on admin move, got %d %s", adminMove.Code, adminMove.Body.String())
+	}
+	var movedResp struct {
+		Data handler.FileView `json:"data"`
+	}
+	_ = json.Unmarshal(adminMove.Body.Bytes(), &movedResp)
+	if movedResp.Data.FolderID != publicFolderID {
+		t.Fatalf("expected folder_id %d, got %d", publicFolderID, movedResp.Data.FolderID)
+	}
+
+	// Grant Alice upload+delete on publicFolder too and verify batch-move back to 研发制品
+	patchAliceBoth := doJSON(t, h, "PATCH", fmt.Sprintf("/api/admin/users/%d", aliceID), map[string]any{
+		"permissions": []map[string]any{
+			{
+				"folder_id":    rdFolderID,
+				"can_download": true,
+				"can_upload":   true,
+				"can_delete":   true,
+			},
+			{
+				"folder_id":    publicFolderID,
+				"can_download": true,
+				"can_upload":   true,
+				"can_delete":   true,
+			},
+		},
+	}, adminCookies)
+	if patchAliceBoth.Code != http.StatusOK {
+		t.Fatalf("patch alice both perms failed: %d", patchAliceBoth.Code)
+	}
+
+	batchMoveRec := doJSON(t, h, "POST", "/api/files/batch-move", map[string]any{
+		"file_ids":         []string{fileID},
+		"target_folder_id": rdFolderID,
+	}, aliceCookies)
+	if batchMoveRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on batch-move, got %d %s", batchMoveRec.Code, batchMoveRec.Body.String())
+	}
+	if !strings.Contains(batchMoveRec.Body.String(), `"moved_count":1`) {
+		t.Fatalf("expected moved_count:1, got %s", batchMoveRec.Body.String())
+	}
+
+	// Verify content integrity is completely intact after rename & moves
+	dlAfter := doJSON(t, h, "GET", "/api/files/"+fileID+"/download", nil, aliceCookies)
+	if dlAfter.Code != http.StatusOK || !bytes.Equal(dlAfter.Body.Bytes(), payload) {
+		t.Fatalf("file content corrupted after rename/move: code=%d len=%d", dlAfter.Code, dlAfter.Body.Len())
+	}
+
+	// Final delete by admin
 	adminDel := doJSON(t, h, "DELETE", "/api/files/"+fileID, nil, adminCookies)
 	if adminDel.Code != http.StatusOK {
 		t.Fatalf("expected 200 when admin deletes, got %d", adminDel.Code)
