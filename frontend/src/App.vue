@@ -43,7 +43,7 @@
           v-else-if="user?.role === 'super_admin'"
           :active-tab="activeView"
           :folders="folders"
-          @update:active-tab="activeView = $event"
+          @update:active-tab="selectAdmin($event)"
           @refresh-folders="refreshFolders"
           @refresh-storage="onAdminStorageRefreshed"
           @notify="notify"
@@ -73,10 +73,47 @@ import AdminConsole from './components/AdminConsole.vue'
 const { applyPreset } = useColors()
 const { init: initToast } = useToast()
 
+type ActiveView = 'files' | 'admin-users' | 'admin-folders' | 'admin-storage'
+const ADMIN_VIEWS = new Set<ActiveView>(['admin-users', 'admin-folders', 'admin-storage'])
+
+function parseRouteFromUrl(): { view: ActiveView; folderId: number | null } {
+  if (typeof window === 'undefined') {
+    return { view: 'files', folderId: null }
+  }
+  const params = new URLSearchParams(window.location.search)
+  const rawView = params.get('view') as ActiveView | null
+  if (rawView && ADMIN_VIEWS.has(rawView)) {
+    return { view: rawView, folderId: null }
+  }
+  const rawFolder = params.get('folder')
+  if (rawFolder) {
+    const parsed = Number(rawFolder)
+    if (Number.isInteger(parsed) && parsed > 0) {
+      return { view: 'files', folderId: parsed }
+    }
+  }
+  return { view: 'files', folderId: null }
+}
+
+function buildUrlForState(view: ActiveView, folderId: number | null): string {
+  if (typeof window === 'undefined') return '/'
+  const url = new URL(window.location.href)
+  url.searchParams.delete('view')
+  url.searchParams.delete('folder')
+  if (view !== 'files') {
+    url.searchParams.set('view', view)
+  } else if (folderId != null) {
+    url.searchParams.set('folder', String(folderId))
+  }
+  return `${url.pathname}${url.search}${url.hash}`
+}
+
+const initialRoute = parseRouteFromUrl()
+
 const user = ref<UserInfo | null>(null)
 const folders = ref<FolderView[]>([])
-const selectedFolderId = ref<number | null>(null)
-const activeView = ref<'files' | 'admin-users' | 'admin-folders' | 'admin-storage'>('files')
+const selectedFolderId = ref<number | null>(initialRoute.folderId)
+const activeView = ref<ActiveView>(initialRoute.view)
 const diskUsage = ref<DiskUsage | null>(null)
 
 const windowWidth = ref(typeof window !== 'undefined' ? window.innerWidth : 1280)
@@ -120,14 +157,51 @@ function openAuthModal(mode: 'login' | 'password') {
   authModalOpen.value = true
 }
 
+function syncUrl(replace = false) {
+  if (typeof window === 'undefined') return
+  const target = buildUrlForState(activeView.value, selectedFolderId.value)
+  const current = `${window.location.pathname}${window.location.search}${window.location.hash}`
+  if (target === current) return
+  if (replace) {
+    window.history.replaceState(null, '', target)
+  } else {
+    window.history.pushState(null, '', target)
+  }
+}
+
+function onPopState() {
+  const next = parseRouteFromUrl()
+  if (next.view !== 'files' && user.value?.role !== 'super_admin') {
+    activeView.value = 'files'
+    selectedFolderId.value = null
+    syncUrl(true)
+    return
+  }
+  if (
+    next.view === 'files' &&
+    next.folderId != null &&
+    folders.value.length > 0 &&
+    !folders.value.some((f) => f.id === next.folderId)
+  ) {
+    activeView.value = 'files'
+    selectedFolderId.value = null
+    syncUrl(true)
+    return
+  }
+  activeView.value = next.view
+  selectedFolderId.value = next.folderId
+}
+
 function selectFolder(folderId: number | null) {
   selectedFolderId.value = folderId
   activeView.value = 'files'
+  syncUrl(false)
   if (isMobile.value) sidebarOpen.value = false
 }
 
 function selectAdmin(view: 'admin-users' | 'admin-folders' | 'admin-storage') {
   activeView.value = view
+  syncUrl(false)
   if (isMobile.value) sidebarOpen.value = false
 }
 
@@ -136,6 +210,7 @@ async function refreshFolders() {
     folders.value = await api.listFolders()
     if (selectedFolderId.value != null && !folders.value.some((f) => f.id === selectedFolderId.value)) {
       selectedFolderId.value = null
+      syncUrl(true)
     }
   } catch (err: any) {
     notify(err?.message || '加载目录失败', 'danger')
@@ -160,6 +235,11 @@ async function bootstrap() {
     user.value = me.authenticated ? me.user : null
   } catch {
     user.value = null
+  }
+  if (activeView.value !== 'files' && user.value?.role !== 'super_admin') {
+    activeView.value = 'files'
+    selectedFolderId.value = null
+    syncUrl(true)
   }
   await refreshFolders()
   await refreshAdminStorage()
@@ -194,6 +274,7 @@ async function handleLogout() {
   diskUsage.value = null
   activeView.value = 'files'
   selectedFolderId.value = null
+  syncUrl(true)
   clearAllOnLogout()
   await refreshFolders()
   await workspaceRef.value?.loadFiles(1)
@@ -217,10 +298,12 @@ setUploadHandlers({
 
 onMounted(() => {
   window.addEventListener('resize', onResize)
+  window.addEventListener('popstate', onPopState)
   void bootstrap()
 })
 
 onBeforeUnmount(() => {
   window.removeEventListener('resize', onResize)
+  window.removeEventListener('popstate', onPopState)
 })
 </script>
