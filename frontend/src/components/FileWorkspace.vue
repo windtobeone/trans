@@ -110,27 +110,29 @@
       </div>
 
       <!-- Search + Optional Cross-Folder Scope Toggle + ButtonToggle Time Filter -->
-      <div style="display: flex; align-items: center; gap: 12px; flex-wrap: wrap;">
-        <va-input
-          v-model="searchQuery"
-          placeholder="模糊搜索文件名..."
-          clearable
-          style="flex: 1; min-width: 220px;"
-        >
-          <template #prependInner>
-            <Search :size="15" style="color: var(--trans-text-secondary);" />
-          </template>
-        </va-input>
+      <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;">
+        <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap; max-width: 100%;">
+          <va-input
+            v-model="searchQuery"
+            placeholder="模糊搜索文件名..."
+            clearable
+            style="width: 280px; max-width: 100%;"
+          >
+            <template #prependInner>
+              <Search :size="15" style="color: var(--trans-text-secondary);" />
+            </template>
+          </va-input>
 
-        <va-button-toggle
-          v-if="showScopeToggle"
-          v-model="searchScope"
-          :options="searchScopeOptions"
-          color="primary"
-          preset="secondary"
-          size="small"
-          border-color="primary"
-        />
+          <va-button-toggle
+            v-if="showScopeToggle"
+            v-model="searchScope"
+            :options="searchScopeOptions"
+            color="primary"
+            preset="secondary"
+            size="small"
+            border-color="primary"
+          />
+        </div>
 
         <va-button-toggle
           v-model="timePreset"
@@ -388,7 +390,7 @@
 
         <!-- Type / Inline Progress Column -->
         <template #cell(file_type)="{ rowData }">
-          <div v-if="rowData.row_kind === 'upload'" style="min-width: 185px; max-width: 240px;">
+          <div v-if="rowData.row_kind === 'upload'" style="min-width: 160px; max-width: 210px;">
             <div
               class="tabular-nums"
               style="display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; margin-bottom: 4px;"
@@ -1209,9 +1211,9 @@ const isCrossFolderSearch = computed(() => showScopeToggle.value && searchScope.
 
 const columns = [
   { key: 'original_name', label: '文件名' },
-  { key: 'size_bytes', label: '大小', width: '150px' },
-  { key: 'file_type', label: '类型', width: '210px' },
-  { key: 'created_at', label: '上传时间', width: '155px' },
+  { key: 'size_bytes', label: '大小', width: '132px' },
+  { key: 'file_type', label: '类型', width: '180px' },
+  { key: 'created_at', label: '上传时间', width: '142px' },
 ]
 
 const currentFolder = computed(() =>
@@ -1475,10 +1477,14 @@ defineExpose({ loadFiles })
 }
 
 .trans-th-slot {
-  display: flex;
+  display: inline-flex;
   align-items: center;
   gap: 10px;
   height: 24px;
+}
+
+:deep(.va-data-table__table-th .trans-th-slot span) {
+  flex-grow: 0;
 }
 
 .trans-date-input {
@@ -1523,9 +1529,12 @@ defineExpose({ loadFiles })
   height: 20px;
   display: inline-flex;
   align-items: center;
+  flex: 0 0 auto;
+  flex-grow: 0 !important;
+  width: fit-content;
   color: var(--trans-primary);
   background: var(--trans-sidebar-active);
-  padding: 1px 8px;
+  padding: 1px 10px;
   border-radius: 999px;
   white-space: nowrap;
   flex-shrink: 0;
@@ -1542,7 +1551,7 @@ defineExpose({ loadFiles })
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  min-width: 240px;
+  min-width: 180px;
 }
 
 .trans-name-main {
