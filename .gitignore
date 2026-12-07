@@ -1,0 +1,22 @@
+# Dependencies & build artifacts
+node_modules/
+frontend/dist/
+backend/bin/
+*.exe
+*.out
+
+# Environment & local secrets
+.env
+.env.local
+
+# Persistent runtime data
+data/
+*.db
+*.db-wal
+*.db-shm
+*.part
+
+# IDE / OS
+.DS_Store
+.idea/
+.vscode/
