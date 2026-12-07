@@ -4,20 +4,6 @@
       <div class="trans-section-label">目录空间</div>
 
       <div
-        class="trans-sidebar-item"
-        :class="{ active: activeView === 'files' && selectedFolderId === null }"
-        @click="$emit('select-folder', null)"
-      >
-        <div style="display: flex; align-items: center; gap: 8px;">
-          <FolderSearch :size="16" />
-          <span>全部可见文件</span>
-        </div>
-        <span class="tabular-nums" style="font-size: 12px; color: var(--trans-text-secondary);">
-          {{ totalVisibleFiles }}
-        </span>
-      </div>
-
-      <div
         v-for="folder in folders"
         :key="folder.id"
         class="trans-sidebar-item"
@@ -98,7 +84,7 @@
 
 <script setup lang="ts">
 import { computed } from 'vue'
-import { FolderSearch, Globe, Lock, Users, FolderCog, HardDrive } from 'lucide-vue-next'
+import { Globe, Lock, Users, FolderCog, HardDrive } from 'lucide-vue-next'
 import type { DiskUsage, FolderView } from '../api/client'
 import { formatBytes } from '../utils/format'
 
@@ -111,13 +97,9 @@ const props = defineProps<{
 }>()
 
 defineEmits<{
-  (e: 'select-folder', folderId: number | null): void
+  (e: 'select-folder', folderId: number): void
   (e: 'select-admin', view: 'admin-users' | 'admin-folders' | 'admin-storage'): void
 }>()
-
-const totalVisibleFiles = computed(() =>
-  props.folders.reduce((sum, f) => sum + (f.file_count || 0), 0),
-)
 
 const usedPercent = computed(() => {
   if (!props.diskUsage || !props.diskUsage.total_bytes) return 0

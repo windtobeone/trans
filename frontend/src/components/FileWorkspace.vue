@@ -47,7 +47,7 @@
         <div class="trans-workspace-header-left">
           <div class="trans-workspace-title-row">
             <h2 style="margin: 0; font-size: 18px; font-weight: 700; line-height: 24px; white-space: nowrap;">
-              {{ currentFolder ? currentFolder.name : '全部可见文件' }}
+              {{ currentFolder ? currentFolder.name : '暂无可用目录' }}
             </h2>
             <va-chip
               v-if="currentFolder"
@@ -65,7 +65,13 @@
             </va-chip>
           </div>
           <p class="trans-workspace-desc">
-            {{ currentFolder ? (currentFolder.description || '暂无目录说明') : '跨所有授权目录统一浏览与检索文件' }}
+            {{
+              isCrossFolderSearch
+                ? `正在跨全部可见目录检索「${searchQuery.trim()}」`
+                : currentFolder
+                  ? (currentFolder.description || '暂无目录说明')
+                  : '请先创建或联系管理员分配目录权限'
+            }}
           </p>
         </div>
 
@@ -93,39 +99,17 @@
             </va-button>
           </va-button-group>
 
-          <template v-if="uploadableFolders.length > 0">
-            <va-button
-              v-if="currentFolder && currentFolder.permissions.can_upload"
-              color="primary"
-              @click="triggerFilePicker(currentFolder.id)"
-            >
-              <Upload :size="15" style="margin-right: 6px;" /> 上传文件
-            </va-button>
-            <va-dropdown v-else placement="bottom-end">
-              <template #anchor>
-                <va-button color="primary">
-                  <Upload :size="15" style="margin-right: 6px;" /> 上传到目录
-                </va-button>
-              </template>
-              <va-dropdown-content style="padding: 6px; min-width: 180px;">
-                <div style="font-size: 11px; color: var(--trans-text-secondary); padding: 4px 8px;">选择目标上传目录</div>
-                <va-button
-                  v-for="uf in uploadableFolders"
-                  :key="uf.id"
-                  preset="plain"
-                  size="small"
-                  style="width: 100%; justify-content: flex-start;"
-                  @click="triggerFilePicker(uf.id)"
-                >
-                  {{ uf.name }}
-                </va-button>
-              </va-dropdown-content>
-            </va-dropdown>
-          </template>
+          <va-button
+            v-if="currentFolder?.permissions.can_upload"
+            color="primary"
+            @click="triggerFilePicker(currentFolder.id)"
+          >
+            <Upload :size="15" style="margin-right: 6px;" /> 上传文件
+          </va-button>
         </div>
       </div>
 
-      <!-- Search + ButtonToggle Time Filter -->
+      <!-- Search + Optional Cross-Folder Scope Toggle + ButtonToggle Time Filter -->
       <div style="display: flex; align-items: center; gap: 12px; flex-wrap: wrap;">
         <va-input
           v-model="searchQuery"
@@ -137,6 +121,16 @@
             <Search :size="15" style="color: var(--trans-text-secondary);" />
           </template>
         </va-input>
+
+        <va-button-toggle
+          v-if="showScopeToggle"
+          v-model="searchScope"
+          :options="searchScopeOptions"
+          color="primary"
+          preset="secondary"
+          size="small"
+          border-color="primary"
+        />
 
         <va-button-toggle
           v-model="timePreset"
@@ -204,7 +198,7 @@
 
         <template #header(file_type)>
           <div class="trans-th-slot">
-            <span>{{ selectedFolderId === null ? '类型 · 目录' : '类型' }}</span>
+            <span>{{ isCrossFolderSearch ? '类型 · 目录' : '类型' }}</span>
           </div>
         </template>
 
@@ -443,7 +437,7 @@
               {{ formatFileType(rowData.original_name) }}
             </span>
             <span
-              v-if="selectedFolderId === null"
+              v-if="isCrossFolderSearch"
               class="trans-folder-tag"
               :title="`所属目录：${rowData.folder_name}`"
             >
@@ -854,6 +848,7 @@ const page = ref(1)
 const pageSize = ref(20)
 const loading = ref(false)
 const searchQuery = ref('')
+const searchScope = ref<'folder' | 'all'>('folder')
 const timePreset = ref<'all' | 'today' | '7d' | '30d' | 'custom'>('all')
 const customStart = ref('')
 const customEnd = ref('')
@@ -925,7 +920,9 @@ const visibleUploadRows = computed<UploadRow[]>(() => {
   const q = searchQuery.value.trim().toLowerCase()
   return uploadTasks.value
     .filter((t) => {
-      if (props.selectedFolderId !== null && t.folderId !== props.selectedFolderId) return false
+      if (!isCrossFolderSearch.value && props.selectedFolderId !== null && t.folderId !== props.selectedFolderId) {
+        return false
+      }
       if (q && !t.fileName.toLowerCase().includes(q)) return false
       return true
     })
@@ -1203,6 +1200,15 @@ const timePresetOptions = [
   { label: '自定义', value: 'custom' },
 ]
 
+const searchScopeOptions = [
+  { label: '当前目录', value: 'folder' },
+  { label: '全部目录', value: 'all' },
+]
+
+const hasSearchQuery = computed(() => searchQuery.value.trim().length > 0)
+const showScopeToggle = computed(() => hasSearchQuery.value && props.folders.length > 1)
+const isCrossFolderSearch = computed(() => showScopeToggle.value && searchScope.value === 'all')
+
 const columns = [
   { key: 'original_name', label: '文件名' },
   { key: 'size_bytes', label: '大小', width: '150px' },
@@ -1263,7 +1269,7 @@ async function loadFiles(targetPage = page.value, silent = false) {
   try {
     const bounds = computeTimeBounds()
     const res = await api.listFiles({
-      folder_id: props.selectedFolderId,
+      folder_id: isCrossFolderSearch.value ? null : props.selectedFolderId,
       q: searchQuery.value,
       start_time: bounds.start_time,
       end_time: bounds.end_time,
@@ -1289,13 +1295,30 @@ async function loadFiles(targetPage = page.value, silent = false) {
 }
 
 let searchTimer: number | undefined
-watch(searchQuery, () => {
+watch(searchQuery, (val) => {
+  if (!val.trim()) {
+    searchScope.value = 'folder'
+  }
   window.clearTimeout(searchTimer)
   searchTimer = window.setTimeout(() => void loadFiles(1), 280)
 })
 
-watch([() => props.selectedFolderId, timePreset, sortBy, sortOrder, pageSize], () => {
+watch(searchScope, () => {
+  if (hasSearchQuery.value) {
+    void loadFiles(1)
+  }
+})
+
+watch(() => props.selectedFolderId, () => {
+  const scopeWillTriggerLoad = searchScope.value === 'all' && hasSearchQuery.value
+  searchScope.value = 'folder'
   dragCounter.value = 0
+  if (!scopeWillTriggerLoad && timePreset.value !== 'custom') {
+    void loadFiles(1)
+  }
+})
+
+watch([timePreset, sortBy, sortOrder, pageSize], () => {
   if (timePreset.value !== 'custom') {
     void loadFiles(1)
   }
@@ -1397,7 +1420,9 @@ onMounted(() => {
   window.addEventListener('pointerdown', closeContextMenu)
   window.addEventListener('scroll', closeContextMenu, true)
   window.addEventListener('keydown', onGlobalKeydown)
-  void loadFiles(1)
+  if (props.selectedFolderId != null) {
+    void loadFiles(1)
+  }
 })
 
 onBeforeUnmount(() => {

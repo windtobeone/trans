@@ -9,7 +9,7 @@
         @open-login="openAuthModal('login')"
         @open-password="openAuthModal('password')"
         @logout="handleLogout"
-        @go-home="selectFolder(null)"
+        @go-home="goHome"
         @jump-to-upload="selectFolder"
       />
     </template>
@@ -173,27 +173,28 @@ function onPopState() {
   const next = parseRouteFromUrl()
   if (next.view !== 'files' && user.value?.role !== 'super_admin') {
     activeView.value = 'files'
-    selectedFolderId.value = null
+    selectedFolderId.value = folders.value[0]?.id ?? null
     syncUrl(true)
     return
   }
-  if (
-    next.view === 'files' &&
-    next.folderId != null &&
-    folders.value.length > 0 &&
-    !folders.value.some((f) => f.id === next.folderId)
-  ) {
-    activeView.value = 'files'
-    selectedFolderId.value = null
-    syncUrl(true)
-    return
+  if (next.view === 'files' && folders.value.length > 0) {
+    if (next.folderId == null || !folders.value.some((f) => f.id === next.folderId)) {
+      activeView.value = 'files'
+      selectedFolderId.value = folders.value[0].id
+      syncUrl(true)
+      return
+    }
   }
   activeView.value = next.view
   selectedFolderId.value = next.folderId
 }
 
+function goHome() {
+  selectFolder(folders.value[0]?.id ?? null)
+}
+
 function selectFolder(folderId: number | null) {
-  selectedFolderId.value = folderId
+  selectedFolderId.value = folderId ?? folders.value[0]?.id ?? null
   activeView.value = 'files'
   syncUrl(false)
   if (isMobile.value) sidebarOpen.value = false
@@ -208,8 +209,14 @@ function selectAdmin(view: 'admin-users' | 'admin-folders' | 'admin-storage') {
 async function refreshFolders() {
   try {
     folders.value = await api.listFolders()
-    if (selectedFolderId.value != null && !folders.value.some((f) => f.id === selectedFolderId.value)) {
+    if (folders.value.length === 0) {
       selectedFolderId.value = null
+      syncUrl(true)
+    } else if (
+      selectedFolderId.value == null ||
+      !folders.value.some((f) => f.id === selectedFolderId.value)
+    ) {
+      selectedFolderId.value = folders.value[0].id
       syncUrl(true)
     }
   } catch (err: any) {
