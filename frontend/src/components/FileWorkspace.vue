@@ -1188,7 +1188,7 @@ async function copyValue(value: string, label: string) {
 }
 
 const dragCounter = ref(0)
-const dragActive = computed(() => dragCounter.value > 0)
+const dragActive = computed(() => props.selectedFolderId !== null && dragCounter.value > 0)
 
 const deleteModalOpen = ref(false)
 const deleting = ref(false)
@@ -1216,11 +1216,9 @@ const currentFolder = computed(() =>
 
 const uploadableFolders = computed(() => props.folders.filter((f) => f.permissions.can_upload))
 
-const uploadTargetFolder = computed(() => {
-  if (currentFolder.value?.permissions.can_upload) return currentFolder.value
-  if (props.selectedFolderId === null && uploadableFolders.value.length === 1) return uploadableFolders.value[0]
-  return null
-})
+const uploadTargetFolder = computed(() =>
+  props.selectedFolderId !== null && currentFolder.value?.permissions.can_upload ? currentFolder.value : null,
+)
 
 const canUploadTarget = computed(() => uploadTargetFolder.value !== null)
 
@@ -1297,6 +1295,7 @@ watch(searchQuery, () => {
 })
 
 watch([() => props.selectedFolderId, timePreset, sortBy, sortOrder, pageSize], () => {
+  dragCounter.value = 0
   if (timePreset.value !== 'custom') {
     void loadFiles(1)
   }
@@ -1325,19 +1324,25 @@ function onFilesSelected(ev: Event) {
 }
 
 function onDragEnter(ev: DragEvent) {
+  if (props.selectedFolderId === null) return
   if (!ev.dataTransfer?.types?.includes('Files')) return
   dragCounter.value++
 }
 function onDragOver(ev: DragEvent) {
   if (ev.dataTransfer) {
-    ev.dataTransfer.dropEffect = canUploadTarget.value ? 'copy' : 'none'
+    ev.dataTransfer.dropEffect = props.selectedFolderId !== null && canUploadTarget.value ? 'copy' : 'none'
   }
 }
 function onDragLeave() {
+  if (props.selectedFolderId === null) {
+    dragCounter.value = 0
+    return
+  }
   dragCounter.value = Math.max(0, dragCounter.value - 1)
 }
 function onDrop(ev: DragEvent) {
   dragCounter.value = 0
+  if (props.selectedFolderId === null) return
   const fl = ev.dataTransfer?.files
   if (!fl || fl.length === 0) return
   const target = uploadTargetFolder.value
