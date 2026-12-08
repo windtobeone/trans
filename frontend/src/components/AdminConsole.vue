@@ -1,25 +1,5 @@
 <template>
   <div style="display: flex; flex-direction: column; gap: 16px;">
-    <!-- Tab switcher aligned with Vuestic ButtonToggle -->
-    <va-card class="trans-card" style="padding: 14px 18px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px;">
-      <div style="display: flex; align-items: center; gap: 10px;">
-        <Shield :size="20" style="color: var(--trans-primary);" />
-        <h2 style="margin: 0; font-size: 18px; font-weight: 700;">超级管理员控制台</h2>
-      </div>
-      <va-button-toggle
-        :model-value="activeTab"
-        :options="[
-          { label: '用户与权限矩阵', value: 'admin-users' },
-          { label: '目录空间管理', value: 'admin-folders' },
-          { label: '存储与分片治理', value: 'admin-storage' },
-        ]"
-        color="primary"
-        preset="secondary"
-        border-color="primary"
-        @update:model-value="$emit('update:activeTab', $event)"
-      />
-    </va-card>
-
     <!-- 1. Users & Permission Matrix -->
     <va-card v-if="activeTab === 'admin-users'" class="trans-card" style="padding: 18px;">
       <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px; flex-wrap: wrap; gap: 10px;">
@@ -181,6 +161,208 @@
       </va-data-table>
     </va-card>
 
+    <!-- 4. Security & Audit -->
+    <template v-if="activeTab === 'admin-security'">
+      <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 16px;">
+        <!-- Password Complexity Policy Card -->
+        <va-card class="trans-card" style="padding: 18px;">
+          <div style="display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; margin-bottom: 14px; flex-wrap: wrap;">
+            <div>
+              <h3 style="margin: 0; font-size: 16px;">密码复杂度策略</h3>
+              <p style="margin: 4px 0 0; font-size: 12px; color: var(--trans-text-secondary);">
+                作用于新建用户、管理员重置密码及用户自助修改密码。
+              </p>
+            </div>
+            <div style="display: flex; gap: 6px;">
+              <va-button preset="secondary" size="small" @click="applyPasswordPreset('basic')">基础</va-button>
+              <va-button preset="secondary" size="small" @click="applyPasswordPreset('strong')">强密码</va-button>
+            </div>
+          </div>
+
+          <div style="display: flex; flex-direction: column; gap: 12px;">
+            <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px;">
+              <span style="font-size: 13px;">最小密码长度（1 ~ 64 位）</span>
+              <input
+                v-model.number="secPasswordPolicy.min_length"
+                type="number"
+                min="1"
+                max="64"
+                class="trans-num-input tabular-nums"
+              />
+            </div>
+
+            <label class="trans-policy-check">
+              <input v-model="secPasswordPolicy.require_uppercase" type="checkbox" />
+              <span>必须包含大写字母（A-Z）</span>
+            </label>
+            <label class="trans-policy-check">
+              <input v-model="secPasswordPolicy.require_lowercase" type="checkbox" />
+              <span>必须包含小写字母（a-z）</span>
+            </label>
+            <label class="trans-policy-check">
+              <input v-model="secPasswordPolicy.require_digit" type="checkbox" />
+              <span>必须包含数字（0-9）</span>
+            </label>
+            <label class="trans-policy-check">
+              <input v-model="secPasswordPolicy.require_special" type="checkbox" />
+              <span>必须包含特殊符号（如 !@#$%^&*）</span>
+            </label>
+            <label class="trans-policy-check">
+              <input v-model="secPasswordPolicy.disallow_username" type="checkbox" />
+              <span>禁止密码中包含用户名</span>
+            </label>
+
+            <div style="display: flex; justify-content: flex-end; margin-top: 6px;">
+              <va-button color="primary" size="small" :loading="savingPolicy" @click="saveSecurityPolicies">
+                保存安全策略
+              </va-button>
+            </div>
+          </div>
+        </va-card>
+
+        <!-- Brute Force Policy Card -->
+        <va-card class="trans-card" style="padding: 18px;">
+          <div style="margin-bottom: 14px;">
+            <h3 style="margin: 0; font-size: 16px;">登录防爆破策略</h3>
+            <p style="margin: 4px 0 0; font-size: 12px; color: var(--trans-text-secondary);">
+              支持任意网段/地点登录，采用 IP + 账号双维度持久化计数与递增冷却锁定。
+            </p>
+          </div>
+
+          <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px;">
+            <div class="trans-field-col">
+              <label>单 IP 失败上限（次）</label>
+              <input v-model.number="secBrutePolicy.ip_max_failures" type="number" min="3" max="100" class="trans-num-input tabular-nums" />
+            </div>
+            <div class="trans-field-col">
+              <label>单账号失败上限（次）</label>
+              <input v-model.number="secBrutePolicy.account_max_failures" type="number" min="3" max="50" class="trans-num-input tabular-nums" />
+            </div>
+            <div class="trans-field-col">
+              <label>统计窗口（分钟）</label>
+              <input v-model.number="secBrutePolicy.window_minutes" type="number" min="1" max="60" class="trans-num-input tabular-nums" />
+            </div>
+            <div class="trans-field-col">
+              <label>基础冷却时长（分钟）</label>
+              <input v-model.number="secBrutePolicy.lock_minutes" type="number" min="1" max="60" class="trans-num-input tabular-nums" />
+            </div>
+          </div>
+
+          <div style="margin-top: 12px; font-size: 12px; color: var(--trans-text-secondary); line-height: 1.5;">
+            连续触发多次锁定时冷却按倍数递增（最高 30 分钟），成功登录后自动清零；超管可随时手动解锁。
+          </div>
+
+          <div style="display: flex; justify-content: flex-end; margin-top: 14px;">
+            <va-button color="primary" size="small" :loading="savingPolicy" @click="saveSecurityPolicies">
+              保存防爆破阈值
+            </va-button>
+          </div>
+        </va-card>
+      </div>
+
+      <!-- Active Lockouts & Failures -->
+      <va-card class="trans-card" style="padding: 18px;">
+        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; flex-wrap: wrap; gap: 10px;">
+          <div>
+            <h3 style="margin: 0; font-size: 16px;">当前受限与异常失败记录</h3>
+            <p style="margin: 4px 0 0; font-size: 12px; color: var(--trans-text-secondary);">
+              实时展示处于冷却锁定或窗口内存在失败尝试的 IP 与账号。
+            </p>
+          </div>
+          <div style="display: flex; gap: 8px;">
+            <va-button preset="secondary" size="small" @click="loadSecurity">刷新</va-button>
+            <va-button v-if="securityAttempts.length > 0" color="warning" size="small" @click="unlockAllAttempts">
+              一键全部解锁
+            </va-button>
+          </div>
+        </div>
+
+        <va-data-table :items="securityAttempts" :columns="attemptColumns" :loading="loadingSecurity" no-data-html="当前无受限或异常登录记录">
+          <template #cell(kind)="{ rowData }">
+            <va-badge
+              :text="rowData.kind === 'account' ? '账号' : '来源 IP'"
+              :color="rowData.kind === 'account' ? 'primary' : 'info'"
+            />
+          </template>
+          <template #cell(status)="{ rowData }">
+            <va-chip size="small" :color="rowData.is_locked ? 'danger' : 'warning'" outline>
+              {{ rowData.is_locked ? `已锁定 (Lv.${rowData.lock_level})` : `失败 ${rowData.fail_count} 次` }}
+            </va-chip>
+          </template>
+          <template #cell(locked_until)="{ rowData }">
+            <span class="tabular-nums">
+              {{ rowData.is_locked ? formatTime(rowData.locked_until) : '-' }}
+            </span>
+          </template>
+          <template #cell(last_fail_at)="{ rowData }">
+            <span class="tabular-nums">{{ formatTime(rowData.last_fail_at) }}</span>
+          </template>
+          <template #cell(actions)="{ rowData }">
+            <va-button preset="secondary" size="small" color="primary" @click="unlockAttempt(rowData)">
+              解锁
+            </va-button>
+          </template>
+        </va-data-table>
+      </va-card>
+
+      <!-- Audit Logs -->
+      <va-card class="trans-card" style="padding: 18px;">
+        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; flex-wrap: wrap; gap: 10px;">
+          <div>
+            <h3 style="margin: 0; font-size: 16px;">操作审计日志</h3>
+            <p style="margin: 4px 0 0; font-size: 12px; color: var(--trans-text-secondary);">
+              记录登录认证、爆破拦截、文件传删改移、目录及安全策略变更轨迹。
+            </p>
+          </div>
+          <div style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center;">
+            <va-input
+              v-model="auditQuery"
+              placeholder="搜索操作人 / 目标 / IP..."
+              clearable
+              style="width: 220px;"
+            />
+            <select v-model="auditStatus" class="trans-native-select" @change="loadAuditLogs(1)">
+              <option value="">全部状态</option>
+              <option value="success">成功</option>
+              <option value="failed">失败</option>
+              <option value="blocked">已拦截</option>
+            </select>
+            <va-button preset="secondary" size="small" @click="loadAuditLogs(1)">检索</va-button>
+          </div>
+        </div>
+
+        <va-data-table :items="auditLogs" :columns="auditColumns" :loading="loadingAudit" no-data-html="暂无审计日志">
+          <template #cell(created_at)="{ rowData }">
+            <span class="tabular-nums" style="font-size: 12px;">{{ formatTime(rowData.created_at) }}</span>
+          </template>
+          <template #cell(action)="{ rowData }">
+            <span style="font-size: 12px; font-weight: 600;">{{ formatAuditAction(rowData.action) }}</span>
+          </template>
+          <template #cell(status)="{ rowData }">
+            <va-chip
+              size="small"
+              outline
+              :color="rowData.status === 'success' ? 'success' : rowData.status === 'blocked' ? 'warning' : 'danger'"
+            >
+              {{ rowData.status === 'success' ? '成功' : rowData.status === 'blocked' ? '已拦截' : '失败' }}
+            </va-chip>
+          </template>
+          <template #cell(ip_addr)="{ rowData }">
+            <span class="tabular-nums" style="font-size: 12px; color: var(--trans-text-secondary);">{{ rowData.ip_addr || '-' }}</span>
+          </template>
+        </va-data-table>
+
+        <div v-if="auditTotal > auditPageSize" style="display: flex; justify-content: flex-end; margin-top: 12px;">
+          <va-pagination
+            v-model="auditPage"
+            :pages="Math.ceil(auditTotal / auditPageSize)"
+            :visible-pages="5"
+            @update:model-value="loadAuditLogs($event)"
+          />
+        </div>
+      </va-card>
+    </template>
+
     <!-- User Modal -->
     <va-modal v-model="userModalOpen" hide-default-actions allow-body-scroll size="medium">
       <h3 style="margin: 0 0 12px; font-size: 17px;">{{ editingUser ? `编辑用户：${editingUser.username}` : '新建普通用户' }}</h3>
@@ -194,8 +376,23 @@
         <va-input
           v-model="userForm.password"
           type="password"
-          :label="editingUser ? '重置密码（留空则不修改）' : '初始密码（至少 6 位）'"
+          :label="editingUser ? '重置密码（留空则不修改）' : `初始密码（至少 ${activePasswordPolicy.min_length} 位）`"
         />
+        <div
+          v-if="!editingUser || userForm.password.length > 0"
+          class="trans-pw-rules"
+        >
+          <div
+            v-for="rule in userPasswordChecks"
+            :key="rule.key"
+            class="trans-pw-rule"
+            :class="{ 'trans-pw-rule--ok': rule.passed }"
+          >
+            <CheckCircle2 v-if="rule.passed" :size="13" />
+            <Circle v-else :size="13" />
+            <span>{{ rule.label }}</span>
+          </div>
+        </div>
         <div>
           <div style="font-size: 13px; font-weight: 600; margin-bottom: 8px;">目录权限矩阵</div>
           <div style="display: flex; flex-direction: column; gap: 8px; max-height: 260px; overflow-y: auto;">
@@ -283,25 +480,29 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, reactive, ref, watch } from 'vue'
-import { Shield, UserPlus, FolderPlus, Trash2 } from 'lucide-vue-next'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { UserPlus, FolderPlus, Trash2, CheckCircle2, Circle } from 'lucide-vue-next'
 import {
   api,
   type ActiveUploadView,
+  type AuditLogView,
+  type BruteForcePolicy,
   type DiskUsage,
   type FolderPermInput,
   type FolderView,
+  type LoginAttemptRecord,
+  type PasswordPolicy,
   type UserWithPerms,
 } from '../api/client'
 import { formatBytes, formatTime } from '../utils/format'
+import { evaluatePasswordChecks } from '../utils/passwordPolicy'
 
 const props = defineProps<{
-  activeTab: 'admin-users' | 'admin-folders' | 'admin-storage'
+  activeTab: 'admin-users' | 'admin-folders' | 'admin-storage' | 'admin-security'
   folders: FolderView[]
 }>()
 
 const emit = defineEmits<{
-  (e: 'update:activeTab', v: 'admin-users' | 'admin-folders' | 'admin-storage'): void
   (e: 'refresh-folders'): void
   (e: 'refresh-storage', usage: DiskUsage): void
   (e: 'notify', msg: string, color?: string): void
@@ -321,6 +522,49 @@ const userForm = reactive({
   password: '',
   permissions: [] as FolderPermInput[],
 })
+
+const activePasswordPolicy = ref<PasswordPolicy>({
+  min_length: 6,
+  require_uppercase: false,
+  require_lowercase: false,
+  require_digit: false,
+  require_special: false,
+  disallow_username: false,
+})
+
+const userPasswordChecks = computed(() =>
+  evaluatePasswordChecks(
+    userForm.password,
+    editingUser.value ? editingUser.value.username : userForm.username,
+    activePasswordPolicy.value,
+  ),
+)
+
+const secPasswordPolicy = reactive<PasswordPolicy>({
+  min_length: 6,
+  require_uppercase: false,
+  require_lowercase: false,
+  require_digit: false,
+  require_special: false,
+  disallow_username: false,
+})
+const secBrutePolicy = reactive<BruteForcePolicy>({
+  ip_max_failures: 10,
+  account_max_failures: 5,
+  window_minutes: 5,
+  lock_minutes: 5,
+})
+const securityAttempts = ref<LoginAttemptRecord[]>([])
+const loadingSecurity = ref(false)
+const savingPolicy = ref(false)
+
+const auditLogs = ref<AuditLogView[]>([])
+const auditTotal = ref(0)
+const auditPage = ref(1)
+const auditPageSize = 20
+const auditQuery = ref('')
+const auditStatus = ref('')
+const loadingAudit = ref(false)
 
 const folderModalOpen = ref(false)
 const editingFolder = ref<FolderView | null>(null)
@@ -361,6 +605,26 @@ const uploadColumns = [
   { key: 'progress', label: '分片进度' },
   { key: 'updated_at', label: '最后活跃' },
   { key: 'actions', label: '操作', align: 'right' as const },
+]
+
+const attemptColumns = [
+  { key: 'kind', label: '维度' },
+  { key: 'target_key', label: '目标账号 / IP' },
+  { key: 'status', label: '当前状态' },
+  { key: 'last_ip', label: '最近来源 IP' },
+  { key: 'locked_until', label: '自动解锁时间' },
+  { key: 'last_fail_at', label: '最近失败时间' },
+  { key: 'actions', label: '操作', align: 'right' as const },
+]
+
+const auditColumns = [
+  { key: 'created_at', label: '时间' },
+  { key: 'actor_name', label: '操作人' },
+  { key: 'action', label: '操作类型' },
+  { key: 'target_name', label: '操作对象' },
+  { key: 'status', label: '结果' },
+  { key: 'ip_addr', label: '来源 IP' },
+  { key: 'detail', label: '备注' },
 ]
 
 async function loadUsers() {
@@ -404,19 +668,29 @@ function buildPermMatrix(existing: FolderPermInput[]): FolderPermInput[] {
   })
 }
 
-function openCreateUser() {
+async function openCreateUser() {
   editingUser.value = null
   userForm.username = ''
   userForm.password = ''
   userForm.permissions = buildPermMatrix([])
+  try {
+    activePasswordPolicy.value = await api.getPasswordPolicy()
+  } catch {
+    // keep current
+  }
   userModalOpen.value = true
 }
 
-function openEditUser(u: UserWithPerms) {
+async function openEditUser(u: UserWithPerms) {
   editingUser.value = u
   userForm.username = u.username
   userForm.password = ''
   userForm.permissions = buildPermMatrix(u.permissions)
+  try {
+    activePasswordPolicy.value = await api.getPasswordPolicy()
+  } catch {
+    // keep current
+  }
   userModalOpen.value = true
 }
 
@@ -566,17 +840,150 @@ async function abortUploadSession(uploadId: string) {
   }
 }
 
+function applyPasswordPreset(preset: 'basic' | 'strong') {
+  if (preset === 'basic') {
+    secPasswordPolicy.min_length = 6
+    secPasswordPolicy.require_uppercase = false
+    secPasswordPolicy.require_lowercase = false
+    secPasswordPolicy.require_digit = false
+    secPasswordPolicy.require_special = false
+    secPasswordPolicy.disallow_username = false
+  } else {
+    secPasswordPolicy.min_length = 10
+    secPasswordPolicy.require_uppercase = true
+    secPasswordPolicy.require_lowercase = true
+    secPasswordPolicy.require_digit = true
+    secPasswordPolicy.require_special = true
+    secPasswordPolicy.disallow_username = true
+  }
+}
+
+async function loadSecurity() {
+  loadingSecurity.value = true
+  try {
+    const res = await api.getAdminSecurity()
+    Object.assign(secPasswordPolicy, res.password_policy)
+    Object.assign(secBrutePolicy, res.brute_force_policy)
+    activePasswordPolicy.value = { ...res.password_policy }
+    securityAttempts.value = res.attempts
+  } catch (err: any) {
+    emit('notify', err?.message || '加载安全配置失败', 'danger')
+  } finally {
+    loadingSecurity.value = false
+  }
+}
+
+async function saveSecurityPolicies() {
+  savingPolicy.value = true
+  try {
+    const normalizedLength = Math.max(1, Math.min(64, Math.floor(Number(secPasswordPolicy.min_length) || 1)))
+    secPasswordPolicy.min_length = normalizedLength
+    const res = await api.updateSecurityPolicy({
+      password_policy: { ...secPasswordPolicy },
+      brute_force_policy: { ...secBrutePolicy },
+    })
+    Object.assign(secPasswordPolicy, res.password_policy)
+    Object.assign(secBrutePolicy, res.brute_force_policy)
+    activePasswordPolicy.value = { ...res.password_policy }
+    emit('notify', '安全策略已保存并立即生效', 'success')
+    void loadAuditLogs(1)
+  } catch (err: any) {
+    emit('notify', err?.message || '保存安全策略失败', 'danger')
+  } finally {
+    savingPolicy.value = false
+  }
+}
+
+async function unlockAttempt(rec: LoginAttemptRecord) {
+  try {
+    await api.unlockSecurity({ kind: rec.kind, target_key: rec.target_key })
+    emit('notify', `已解锁 ${rec.target_key}`, 'success')
+    await loadSecurity()
+    void loadAuditLogs(1)
+  } catch (err: any) {
+    emit('notify', err?.message || '解锁失败', 'danger')
+  }
+}
+
+async function unlockAllAttempts() {
+  try {
+    await api.unlockSecurity({ unlock_all: true })
+    emit('notify', '已清除全部防爆破锁定记录', 'success')
+    await loadSecurity()
+    void loadAuditLogs(1)
+  } catch (err: any) {
+    emit('notify', err?.message || '解锁失败', 'danger')
+  }
+}
+
+async function loadAuditLogs(targetPage = auditPage.value) {
+  loadingAudit.value = true
+  auditPage.value = targetPage
+  try {
+    const res = await api.listAuditLogs({
+      q: auditQuery.value,
+      status: auditStatus.value,
+      page: auditPage.value,
+      page_size: auditPageSize,
+    })
+    auditLogs.value = res.items
+    auditTotal.value = res.total
+  } catch (err: any) {
+    emit('notify', err?.message || '加载审计日志失败', 'danger')
+  } finally {
+    loadingAudit.value = false
+  }
+}
+
+const AUDIT_ACTION_LABELS: Record<string, string> = {
+  login_success: '登录成功',
+  login_failed: '登录失败',
+  login_blocked: '防爆破拦截',
+  logout: '退出登录',
+  password_changed: '修改密码',
+  upload_complete: '上传完成',
+  file_download: '下载文件',
+  batch_download: '打包下载',
+  file_update: '编辑/移动文件',
+  file_delete: '删除文件',
+  batch_delete: '批量删除',
+  batch_move: '批量移动',
+  folder_create: '创建目录空间',
+  folder_update: '修改目录空间',
+  folder_delete: '删除目录空间',
+  subfolder_create: '创建子文件夹',
+  subfolder_update: '修改/移动子文件夹',
+  subfolder_delete: '删除子文件夹',
+  user_create: '新建用户',
+  user_update: '编辑用户',
+  user_delete: '删除用户',
+  security_policy_update: '修改安全策略',
+  security_unlock: '防爆破解锁',
+}
+
+function formatAuditAction(action: string): string {
+  return AUDIT_ACTION_LABELS[action] || action
+}
+
 watch(
   () => props.activeTab,
   (tab) => {
     if (tab === 'admin-users') void loadUsers()
     if (tab === 'admin-storage') void loadStorageAndActive()
+    if (tab === 'admin-security') {
+      void loadSecurity()
+      void loadAuditLogs(1)
+    }
   },
 )
 
 onMounted(() => {
   if (props.activeTab === 'admin-users') void loadUsers()
   if (props.activeTab === 'admin-storage') void loadStorageAndActive()
+  if (props.activeTab === 'admin-security') {
+    void loadSecurity()
+    void loadAuditLogs(1)
+  }
 })
 </script>
 
@@ -595,5 +1002,58 @@ onMounted(() => {
 .stat-value {
   font-size: 16px;
   font-weight: 700;
+}
+.trans-policy-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  cursor: pointer;
+}
+.trans-field-col {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.trans-field-col label {
+  font-size: 12px;
+  color: var(--trans-text-secondary);
+}
+.trans-num-input {
+  width: 92px;
+  padding: 6px 8px;
+  border: 1px solid var(--trans-border);
+  border-radius: 6px;
+  background: var(--trans-bg-canvas);
+  color: var(--trans-text-primary);
+  font-size: 13px;
+}
+.trans-native-select {
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--trans-border);
+  border-radius: 6px;
+  background: var(--trans-bg-canvas);
+  color: var(--trans-text-primary);
+  font-size: 13px;
+}
+.trans-pw-rules {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(107, 104, 96, 0.06);
+  border: 1px solid var(--trans-border);
+}
+.trans-pw-rule {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--trans-text-secondary);
+}
+.trans-pw-rule--ok {
+  color: var(--trans-success);
 }
 </style>

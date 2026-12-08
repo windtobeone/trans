@@ -57,6 +57,17 @@
             <span>存储与分片治理</span>
           </div>
         </div>
+
+        <div
+          class="trans-sidebar-item"
+          :class="{ active: activeView === 'admin-security' }"
+          @click="$emit('select-admin', 'admin-security')"
+        >
+          <div style="display: flex; align-items: center; gap: 8px;">
+            <ShieldCheck :size="16" />
+            <span>安全与审计</span>
+          </div>
+        </div>
       </template>
     </div>
 
@@ -84,21 +95,21 @@
 
 <script setup lang="ts">
 import { computed } from 'vue'
-import { Globe, Lock, Users, FolderCog, HardDrive } from 'lucide-vue-next'
+import { Globe, Lock, Users, FolderCog, HardDrive, ShieldCheck } from 'lucide-vue-next'
 import type { DiskUsage, FolderView } from '../api/client'
 import { formatBytes } from '../utils/format'
 
 const props = defineProps<{
   folders: FolderView[]
   selectedFolderId: number | null
-  activeView: 'files' | 'admin-users' | 'admin-folders' | 'admin-storage'
+  activeView: 'files' | 'admin-users' | 'admin-folders' | 'admin-storage' | 'admin-security'
   isSuperAdmin: boolean
   diskUsage: DiskUsage | null
 }>()
 
 defineEmits<{
   (e: 'select-folder', folderId: number): void
-  (e: 'select-admin', view: 'admin-users' | 'admin-folders' | 'admin-storage'): void
+  (e: 'select-admin', view: 'admin-users' | 'admin-folders' | 'admin-storage' | 'admin-security'): void
 }>()
 
 const usedPercent = computed(() => {

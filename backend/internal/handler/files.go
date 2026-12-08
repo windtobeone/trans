@@ -23,6 +23,8 @@ import (
 type FileView struct {
 	ID               string `json:"id"`
 	FolderID         int64  `json:"folder_id"`
+	SubfolderID      *int64 `json:"subfolder_id"`
+	SubfolderPath    string `json:"subfolder_path,omitempty"`
 	FolderName       string `json:"folder_name"`
 	FolderVisibility string `json:"folder_visibility"`
 	OriginalName     string `json:"original_name"`
@@ -37,17 +39,21 @@ type FileView struct {
 }
 
 type fileIDsReq struct {
-	FileIDs []string `json:"file_ids"`
+	FileIDs      []string `json:"file_ids"`
+	SubfolderIDs []int64  `json:"subfolder_ids"`
 }
 
 type updateFileReq struct {
 	OriginalName *string `json:"original_name"`
 	FolderID     *int64  `json:"folder_id"`
+	SubfolderID  *int64  `json:"subfolder_id"`
 }
 
 type batchMoveReq struct {
-	FileIDs        []string `json:"file_ids"`
-	TargetFolderID int64    `json:"target_folder_id"`
+	FileIDs           []string `json:"file_ids"`
+	SubfolderIDs      []int64  `json:"subfolder_ids"`
+	TargetFolderID    int64    `json:"target_folder_id"`
+	TargetSubfolderID *int64   `json:"target_subfolder_id"`
 }
 
 // ListFiles queries files across visible folders with fuzzy name search, time range, sorting, and pagination.
@@ -103,12 +109,38 @@ func (a *App) ListFiles(w http.ResponseWriter, r *http.Request) {
 		args = append(args, u.ID)
 	}
 
+	keyword := strings.TrimSpace(q.Get("q"))
 	if hasFolderFilter {
 		conditions = append(conditions, `fi.folder_id = ?`)
 		args = append(args, folderID)
+
+		if keyword == "" {
+			rawSub := strings.TrimSpace(q.Get("subfolder_id"))
+			if rawSub != "" && rawSub != "0" {
+				subID, err := strconv.ParseInt(rawSub, 10, 64)
+				if err != nil || subID <= 0 {
+					middleware.WriteError(w, http.StatusBadRequest, "INVALID_SUBFOLDER_ID", "无效的子目录 ID")
+					return
+				}
+				var subRoot int64
+				err = a.DB.QueryRow(`SELECT root_folder_id FROM subfolders WHERE id = ?`, subID).Scan(&subRoot)
+				if errors.Is(err, sql.ErrNoRows) || subRoot != folderID {
+					middleware.WriteError(w, http.StatusNotFound, "SUBFOLDER_NOT_FOUND", "子目录不存在")
+					return
+				}
+				if err != nil {
+					middleware.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "查询子目录失败")
+					return
+				}
+				conditions = append(conditions, `fi.subfolder_id = ?`)
+				args = append(args, subID)
+			} else {
+				conditions = append(conditions, `fi.subfolder_id IS NULL`)
+			}
+		}
 	}
 
-	if keyword := strings.TrimSpace(q.Get("q")); keyword != "" {
+	if keyword != "" {
 		escaped := escapeLike(keyword)
 		conditions = append(conditions, `LOWER(fi.original_name) LIKE '%' || LOWER(?) || '%' ESCAPE '\'`)
 		args = append(args, escaped)
@@ -159,7 +191,7 @@ func (a *App) ListFiles(w http.ResponseWriter, r *http.Request) {
 
 	offset := (page - 1) * pageSize
 	listSQL := fmt.Sprintf(`
-		SELECT fi.id, fi.folder_id, fo.name, fo.visibility, fi.original_name,
+		SELECT fi.id, fi.folder_id, fi.subfolder_id, fo.name, fo.visibility, fi.original_name,
 		       fi.size_bytes, fi.mime_type, fi.sha256, fi.integrity_status,
 		       fi.uploaded_by_name, fi.created_at
 		FROM files fi
@@ -178,8 +210,9 @@ func (a *App) ListFiles(w http.ResponseWriter, r *http.Request) {
 	items := []FileView{}
 	for rows.Next() {
 		var fv FileView
+		var subNull sql.NullInt64
 		if err := rows.Scan(
-			&fv.ID, &fv.FolderID, &fv.FolderName, &fv.FolderVisibility, &fv.OriginalName,
+			&fv.ID, &fv.FolderID, &subNull, &fv.FolderName, &fv.FolderVisibility, &fv.OriginalName,
 			&fv.SizeBytes, &fv.MimeType, &fv.SHA256, &fv.IntegrityStatus,
 			&fv.UploadedByName, &fv.CreatedAt,
 		); err != nil {
@@ -187,11 +220,16 @@ func (a *App) ListFiles(w http.ResponseWriter, r *http.Request) {
 			middleware.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "读取文件记录失败")
 			return
 		}
+		if subNull.Valid {
+			v := subNull.Int64
+			fv.SubfolderID = &v
+		}
 		items = append(items, fv)
 	}
 	_ = rows.Close()
 
 	permCache := make(map[int64]auth.FolderPerm)
+	pathCache := make(map[int64]string)
 	for i := range items {
 		perm, ok := permCache[items[i].FolderID]
 		if !ok {
@@ -203,6 +241,15 @@ func (a *App) ListFiles(w http.ResponseWriter, r *http.Request) {
 		}
 		items[i].CanDownload = perm.CanDownload
 		items[i].CanDelete = perm.CanDelete
+		if items[i].SubfolderID != nil {
+			sid := *items[i].SubfolderID
+			sp, cached := pathCache[sid]
+			if !cached {
+				sp = a.buildSubfolderPathString(items[i].SubfolderID)
+				pathCache[sid] = sp
+			}
+			items[i].SubfolderPath = sp
+		}
 	}
 
 	middleware.WriteJSON(w, http.StatusOK, map[string]any{
@@ -271,19 +318,30 @@ func (a *App) DownloadFile(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", ct)
 
+	rng := r.Header.Get("Range")
+	if rng == "" || strings.HasPrefix(rng, "bytes=0-") {
+		var uid *int64
+		uname := "guest"
+		if u != nil {
+			uid = &u.ID
+			uname = u.Username
+		}
+		auth.RecordAudit(a.DB, uid, uname, "file_download", "file", fileID, originalName, "", clientIP(r), "success")
+	}
+
 	http.ServeContent(w, r, originalName, time.Unix(createdAt, 0), f)
 }
 
-// BatchDownload streams multiple authorized files as an uncompressed ZIP archive.
+// BatchDownload streams multiple authorized files and/or subfolders as an uncompressed ZIP archive.
 func (a *App) BatchDownload(w http.ResponseWriter, r *http.Request) {
 	u := middleware.UserFromContext(r.Context())
-	ids, err := parseBatchIDs(r)
-	if err != nil || len(ids) == 0 {
-		middleware.WriteError(w, http.StatusBadRequest, "INVALID_REQUEST", "请提供至少一个文件 ID")
+	fileIDs, subIDs, err := parseBatchSelection(r)
+	if err != nil || (len(fileIDs) == 0 && len(subIDs) == 0) {
+		middleware.WriteError(w, http.StatusBadRequest, "INVALID_REQUEST", "请提供至少一个文件或文件夹")
 		return
 	}
-	if len(ids) > 200 {
-		middleware.WriteError(w, http.StatusBadRequest, "TOO_MANY_FILES", "单次批量下载最多支持 200 个文件")
+	if len(fileIDs) > 200 || len(subIDs) > 50 {
+		middleware.WriteError(w, http.StatusBadRequest, "TOO_MANY_FILES", "单次批量下载最多支持 200 个文件与 50 个文件夹")
 		return
 	}
 
@@ -294,7 +352,25 @@ func (a *App) BatchDownload(w http.ResponseWriter, r *http.Request) {
 	var entries []dlEntry
 	usedNames := make(map[string]int)
 
-	for _, id := range ids {
+	addUniqueEntry := func(relZipPath, fullPath string) {
+		relZipPath = strings.TrimLeft(relZipPath, "/")
+		if cnt := usedNames[strings.ToLower(relZipPath)]; cnt > 0 {
+			dir := filepath.Dir(relZipPath)
+			base := filepath.Base(relZipPath)
+			ext := filepath.Ext(base)
+			stem := strings.TrimSuffix(base, ext)
+			renamed := fmt.Sprintf("%s (%d)%s", stem, cnt, ext)
+			if dir != "." && dir != "" {
+				relZipPath = filepath.ToSlash(filepath.Join(dir, renamed))
+			} else {
+				relZipPath = renamed
+			}
+		}
+		usedNames[strings.ToLower(relZipPath)]++
+		entries = append(entries, dlEntry{name: relZipPath, path: fullPath})
+	}
+
+	for _, id := range fileIDs {
 		var folderID int64
 		var origName, storageKey string
 		err := a.DB.QueryRow(`SELECT folder_id, original_name, storage_key FROM files WHERE id = ?`, id).
@@ -318,20 +394,99 @@ func (a *App) BatchDownload(w http.ResponseWriter, r *http.Request) {
 		}
 
 		safeName := storage.SanitizeFilename(origName)
-		if cnt := usedNames[safeName]; cnt > 0 {
-			ext := filepath.Ext(safeName)
-			stem := strings.TrimSuffix(safeName, ext)
-			safeName = fmt.Sprintf("%s (%d)%s", stem, cnt, ext)
-		}
-		usedNames[storage.SanitizeFilename(origName)]++
-
 		fullPath := a.Storage.FileFullPath(storageKey)
 		if _, err := os.Stat(fullPath); err != nil {
 			middleware.WriteError(w, http.StatusNotFound, "PHYSICAL_FILE_MISSING", "部分物理文件缺失")
 			return
 		}
-		entries = append(entries, dlEntry{name: safeName, path: fullPath})
+		addUniqueEntry(safeName, fullPath)
 	}
+
+	for _, sid := range subIDs {
+		var rootFolderID int64
+		var subName string
+		err := a.DB.QueryRow(`SELECT root_folder_id, name FROM subfolders WHERE id = ?`, sid).Scan(&rootFolderID, &subName)
+		if errors.Is(err, sql.ErrNoRows) {
+			middleware.WriteError(w, http.StatusNotFound, "SUBFOLDER_NOT_FOUND", "部分子文件夹不存在")
+			return
+		}
+		if err != nil {
+			middleware.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "查询子文件夹失败")
+			return
+		}
+		visible, perm, err := auth.EffectiveFolderPerm(a.DB, u, rootFolderID)
+		if err != nil {
+			middleware.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "权限校验失败")
+			return
+		}
+		if !visible || !perm.CanDownload {
+			middleware.WriteError(w, http.StatusForbidden, "FORBIDDEN", "包含无权下载的文件夹")
+			return
+		}
+
+		var collectErr error
+		var walkSubfolder func(curID int64, prefix string)
+		walkSubfolder = func(curID int64, prefix string) {
+			if collectErr != nil {
+				return
+			}
+			fRows, err := a.DB.Query(`SELECT original_name, storage_key FROM files WHERE subfolder_id = ? ORDER BY original_name ASC`, curID)
+			if err != nil {
+				collectErr = err
+				return
+			}
+			for fRows.Next() {
+				var oName, sKey string
+				if err := fRows.Scan(&oName, &sKey); err != nil {
+					continue
+				}
+				fp := a.Storage.FileFullPath(sKey)
+				if _, err := os.Stat(fp); err == nil {
+					addUniqueEntry(prefix+"/"+storage.SanitizeFilename(oName), fp)
+				}
+			}
+			_ = fRows.Close()
+
+			cRows, err := a.DB.Query(`SELECT id, name FROM subfolders WHERE parent_id = ? ORDER BY name ASC`, curID)
+			if err != nil {
+				collectErr = err
+				return
+			}
+			type childPair struct {
+				id   int64
+				name string
+			}
+			var children []childPair
+			for cRows.Next() {
+				var cp childPair
+				if cRows.Scan(&cp.id, &cp.name) == nil {
+					children = append(children, cp)
+				}
+			}
+			_ = cRows.Close()
+			for _, ch := range children {
+				walkSubfolder(ch.id, prefix+"/"+storage.SanitizeFilename(ch.name))
+			}
+		}
+		walkSubfolder(sid, storage.SanitizeFilename(subName))
+		if collectErr != nil {
+			middleware.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "遍历文件夹内容失败")
+			return
+		}
+	}
+
+	if len(entries) == 0 {
+		middleware.WriteError(w, http.StatusBadRequest, "EMPTY_ARCHIVE", "所选内容中没有可下载的文件")
+		return
+	}
+
+	var uid *int64
+	uname := "guest"
+	if u != nil {
+		uid = &u.ID
+		uname = u.Username
+	}
+	auth.RecordAudit(a.DB, uid, uname, "batch_download", "archive", "", fmt.Sprintf("%d 个文件", len(entries)), "", clientIP(r), "success")
 
 	zipName := fmt.Sprintf("trans-files-%s.zip", time.Now().Format("20060102-150405"))
 	w.Header().Set("Content-Type", "application/zip")
@@ -381,8 +536,8 @@ func (a *App) DeleteFile(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var folderID int64
-	var storageKey string
-	err := a.DB.QueryRow(`SELECT folder_id, storage_key FROM files WHERE id = ?`, fileID).Scan(&folderID, &storageKey)
+	var origName, storageKey string
+	err := a.DB.QueryRow(`SELECT folder_id, original_name, storage_key FROM files WHERE id = ?`, fileID).Scan(&folderID, &origName, &storageKey)
 	if errors.Is(err, sql.ErrNoRows) {
 		middleware.WriteError(w, http.StatusNotFound, "NOT_FOUND", "文件不存在")
 		return
@@ -407,6 +562,7 @@ func (a *App) DeleteFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.Storage.RemoveFinalFile(storageKey)
+	auth.RecordAudit(a.DB, &u.ID, u.Username, "file_delete", "file", fileID, origName, "", clientIP(r), "success")
 	middleware.WriteJSON(w, http.StatusOK, map[string]any{"deleted": true})
 }
 
@@ -469,6 +625,7 @@ func (a *App) BatchDelete(w http.ResponseWriter, r *http.Request) {
 	for _, t := range targets {
 		a.Storage.RemoveFinalFile(t.storageKey)
 	}
+	auth.RecordAudit(a.DB, &u.ID, u.Username, "batch_delete", "file", "", fmt.Sprintf("%d 个文件", len(targets)), "", clientIP(r), "success")
 	middleware.WriteJSON(w, http.StatusOK, map[string]any{"deleted_count": len(targets)})
 }
 
@@ -492,11 +649,12 @@ func (a *App) UpdateFile(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var curFolderID int64
+	var curSubNull sql.NullInt64
 	var curName, curMime string
 	err := a.DB.QueryRow(
-		`SELECT folder_id, original_name, mime_type FROM files WHERE id = ?`,
+		`SELECT folder_id, subfolder_id, original_name, mime_type FROM files WHERE id = ?`,
 		fileID,
-	).Scan(&curFolderID, &curName, &curMime)
+	).Scan(&curFolderID, &curSubNull, &curName, &curMime)
 	if errors.Is(err, sql.ErrNoRows) {
 		middleware.WriteError(w, http.StatusNotFound, "NOT_FOUND", "文件不存在")
 		return
@@ -532,6 +690,12 @@ func (a *App) UpdateFile(w http.ResponseWriter, r *http.Request) {
 	}
 
 	newFolderID := curFolderID
+	var newSubID *int64
+	if curSubNull.Valid {
+		v := curSubNull.Int64
+		newSubID = &v
+	}
+
 	if req.FolderID != nil {
 		if *req.FolderID <= 0 {
 			middleware.WriteError(w, http.StatusBadRequest, "INVALID_FOLDER_ID", "无效的目标目录 ID")
@@ -543,17 +707,56 @@ func (a *App) UpdateFile(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			newFolderID = *req.FolderID
+			newSubID = nil
 		}
 	}
 
+	if req.SubfolderID != nil {
+		if *req.SubfolderID <= 0 {
+			newSubID = nil
+		} else {
+			var subRoot int64
+			err := a.DB.QueryRow(`SELECT root_folder_id FROM subfolders WHERE id = ?`, *req.SubfolderID).Scan(&subRoot)
+			if errors.Is(err, sql.ErrNoRows) || subRoot != newFolderID {
+				middleware.WriteError(w, http.StatusNotFound, "SUBFOLDER_NOT_FOUND", "目标子目录不存在")
+				return
+			}
+			if err != nil {
+				middleware.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "查询目标子目录失败")
+				return
+			}
+			if status, code, msg := a.checkFolderUploadTarget(u, newFolderID); status != 0 {
+				middleware.WriteError(w, status, code, msg)
+				return
+			}
+			v := *req.SubfolderID
+			newSubID = &v
+		}
+	}
+
+	movedLocation := newFolderID != curFolderID || ((newSubID == nil) != !curSubNull.Valid) || (newSubID != nil && curSubNull.Valid && *newSubID != curSubNull.Int64)
+	if movedLocation {
+		resolved, rerr := resolveUniqueFilename(a.DB, newFolderID, newSubID, newName)
+		if rerr != nil {
+			middleware.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "检查目标文件名冲突失败")
+			return
+		}
+		newName = resolved
+	}
+
+	var subArg any
+	if newSubID != nil {
+		subArg = *newSubID
+	}
 	if _, err := a.DB.Exec(
-		`UPDATE files SET folder_id = ?, original_name = ?, mime_type = ? WHERE id = ?`,
-		newFolderID, newName, newMime, fileID,
+		`UPDATE files SET folder_id = ?, subfolder_id = ?, original_name = ?, mime_type = ? WHERE id = ?`,
+		newFolderID, subArg, newName, newMime, fileID,
 	); err != nil {
 		middleware.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "更新文件信息失败")
 		return
 	}
 
+	auth.RecordAudit(a.DB, &u.ID, u.Username, "file_update", "file", fileID, newName, "", clientIP(r), "success")
 	fv, err := a.loadFileView(u, fileID)
 	if err != nil {
 		middleware.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "读取更新后的文件信息失败")
@@ -562,16 +765,16 @@ func (a *App) UpdateFile(w http.ResponseWriter, r *http.Request) {
 	middleware.WriteJSON(w, http.StatusOK, fv)
 }
 
-// BatchMove moves multiple authorized files to a target uploadable folder inside one transaction.
+// BatchMove moves multiple authorized files/subfolders to a target uploadable folder/subfolder inside one transaction.
 func (a *App) BatchMove(w http.ResponseWriter, r *http.Request) {
 	u := middleware.UserFromContext(r.Context())
 	var req batchMoveReq
-	if err := decodeJSON(r, &req); err != nil || len(req.FileIDs) == 0 || req.TargetFolderID <= 0 {
-		middleware.WriteError(w, http.StatusBadRequest, "INVALID_REQUEST", "请提供文件 ID 列表和有效的目标目录")
+	if err := decodeJSON(r, &req); err != nil || (len(req.FileIDs) == 0 && len(req.SubfolderIDs) == 0) || req.TargetFolderID <= 0 {
+		middleware.WriteError(w, http.StatusBadRequest, "INVALID_REQUEST", "请提供文件/文件夹 ID 列表和有效的目标目录")
 		return
 	}
-	if len(req.FileIDs) > 200 {
-		middleware.WriteError(w, http.StatusBadRequest, "TOO_MANY_FILES", "单次批量移动最多支持 200 个文件")
+	if len(req.FileIDs) > 200 || len(req.SubfolderIDs) > 50 {
+		middleware.WriteError(w, http.StatusBadRequest, "TOO_MANY_FILES", "单次批量移动最多支持 200 个文件与 50 个文件夹")
 		return
 	}
 
@@ -580,8 +783,28 @@ func (a *App) BatchMove(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var targetSubID *int64
+	if req.TargetSubfolderID != nil && *req.TargetSubfolderID > 0 {
+		var subRoot int64
+		err := a.DB.QueryRow(`SELECT root_folder_id FROM subfolders WHERE id = ?`, *req.TargetSubfolderID).Scan(&subRoot)
+		if errors.Is(err, sql.ErrNoRows) || subRoot != req.TargetFolderID {
+			middleware.WriteError(w, http.StatusNotFound, "SUBFOLDER_NOT_FOUND", "目标子目录不存在")
+			return
+		}
+		if err != nil {
+			middleware.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "查询目标子目录失败")
+			return
+		}
+		v := *req.TargetSubfolderID
+		targetSubID = &v
+	}
+
 	seen := make(map[string]struct{}, len(req.FileIDs))
-	var moveIDs []string
+	type moveFileEntry struct {
+		id   string
+		name string
+	}
+	var moveFiles []moveFileEntry
 	for _, rawID := range req.FileIDs {
 		id := strings.TrimSpace(rawID)
 		if id == "" {
@@ -593,7 +816,9 @@ func (a *App) BatchMove(w http.ResponseWriter, r *http.Request) {
 		seen[id] = struct{}{}
 
 		var srcFolderID int64
-		err := a.DB.QueryRow(`SELECT folder_id FROM files WHERE id = ?`, id).Scan(&srcFolderID)
+		var srcSubNull sql.NullInt64
+		var origName string
+		err := a.DB.QueryRow(`SELECT folder_id, subfolder_id, original_name FROM files WHERE id = ?`, id).Scan(&srcFolderID, &srcSubNull, &origName)
 		if errors.Is(err, sql.ErrNoRows) {
 			middleware.WriteError(w, http.StatusNotFound, "NOT_FOUND", "部分文件不存在")
 			return
@@ -612,12 +837,68 @@ func (a *App) BatchMove(w http.ResponseWriter, r *http.Request) {
 			middleware.WriteError(w, http.StatusForbidden, "FORBIDDEN", "包含无权移动的文件")
 			return
 		}
-		if srcFolderID != req.TargetFolderID {
-			moveIDs = append(moveIDs, id)
+		sameSub := (!srcSubNull.Valid && targetSubID == nil) || (srcSubNull.Valid && targetSubID != nil && srcSubNull.Int64 == *targetSubID)
+		if srcFolderID != req.TargetFolderID || !sameSub {
+			moveFiles = append(moveFiles, moveFileEntry{id: id, name: origName})
 		}
 	}
 
-	if len(moveIDs) == 0 {
+	type moveSubEntry struct {
+		id         int64
+		srcRootID  int64
+		descendant []int64
+	}
+	var moveSubs []moveSubEntry
+	seenSub := make(map[int64]struct{}, len(req.SubfolderIDs))
+	for _, sid := range req.SubfolderIDs {
+		if sid <= 0 {
+			continue
+		}
+		if _, dup := seenSub[sid]; dup {
+			continue
+		}
+		seenSub[sid] = struct{}{}
+
+		var srcRootID int64
+		var srcParentNull sql.NullInt64
+		err := a.DB.QueryRow(`SELECT root_folder_id, parent_id FROM subfolders WHERE id = ?`, sid).Scan(&srcRootID, &srcParentNull)
+		if errors.Is(err, sql.ErrNoRows) {
+			middleware.WriteError(w, http.StatusNotFound, "SUBFOLDER_NOT_FOUND", "部分子文件夹不存在")
+			return
+		}
+		if err != nil {
+			middleware.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "查询子文件夹失败")
+			return
+		}
+		visible, perm, err := auth.EffectiveFolderPerm(a.DB, u, srcRootID)
+		if err != nil {
+			middleware.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "权限校验失败")
+			return
+		}
+		if !visible || !perm.CanDelete {
+			middleware.WriteError(w, http.StatusForbidden, "FORBIDDEN", "包含无权移动的子文件夹")
+			return
+		}
+		desc, err := a.collectSubtreeIDs(sid)
+		if err != nil {
+			middleware.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "检查文件夹层级失败")
+			return
+		}
+		if targetSubID != nil {
+			for _, did := range desc {
+				if did == *targetSubID {
+					middleware.WriteError(w, http.StatusBadRequest, "CYCLE_DETECTED", "不能将文件夹移动到自身或其子文件夹下")
+					return
+				}
+			}
+		}
+		sameParent := (!srcParentNull.Valid && targetSubID == nil) || (srcParentNull.Valid && targetSubID != nil && srcParentNull.Int64 == *targetSubID)
+		if srcRootID != req.TargetFolderID || !sameParent {
+			moveSubs = append(moveSubs, moveSubEntry{id: sid, srcRootID: srcRootID, descendant: desc})
+		}
+	}
+
+	if len(moveFiles) == 0 && len(moveSubs) == 0 {
 		middleware.WriteJSON(w, http.StatusOK, map[string]any{"moved_count": 0})
 		return
 	}
@@ -629,18 +910,61 @@ func (a *App) BatchMove(w http.ResponseWriter, r *http.Request) {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	for _, id := range moveIDs {
-		if _, err := tx.Exec(`UPDATE files SET folder_id = ? WHERE id = ?`, req.TargetFolderID, id); err != nil {
-			middleware.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "批量移动失败")
+	var targetSubArg any
+	if targetSubID != nil {
+		targetSubArg = *targetSubID
+	}
+
+	for _, mf := range moveFiles {
+		resolvedName, err := resolveUniqueFilename(tx, req.TargetFolderID, targetSubID, mf.name)
+		if err != nil {
+			middleware.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "处理目标文件名冲突失败")
+			return
+		}
+		if _, err := tx.Exec(
+			`UPDATE files SET folder_id = ?, subfolder_id = ?, original_name = ? WHERE id = ?`,
+			req.TargetFolderID, targetSubArg, resolvedName, mf.id,
+		); err != nil {
+			middleware.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "批量移动文件失败")
 			return
 		}
 	}
+
+	now := time.Now().Unix()
+	for _, ms := range moveSubs {
+		if _, err := tx.Exec(
+			`UPDATE subfolders SET root_folder_id = ?, parent_id = ?, updated_at = ? WHERE id = ?`,
+			req.TargetFolderID, targetSubArg, now, ms.id,
+		); err != nil {
+			if strings.Contains(err.Error(), "UNIQUE") {
+				middleware.WriteError(w, http.StatusConflict, "SUBFOLDER_EXISTS", "目标位置已存在同名子文件夹")
+				return
+			}
+			middleware.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "批量移动子文件夹失败")
+			return
+		}
+		if ms.srcRootID != req.TargetFolderID {
+			for _, did := range ms.descendant {
+				if _, err := tx.Exec(`UPDATE subfolders SET root_folder_id = ? WHERE id = ?`, req.TargetFolderID, did); err != nil {
+					middleware.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "更新子文件夹归属空间失败")
+					return
+				}
+				if _, err := tx.Exec(`UPDATE files SET folder_id = ? WHERE subfolder_id = ?`, req.TargetFolderID, did); err != nil {
+					middleware.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "更新子文件夹内文件归属失败")
+					return
+				}
+			}
+		}
+	}
+
 	if err := tx.Commit(); err != nil {
 		middleware.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "提交移动事务失败")
 		return
 	}
 
-	middleware.WriteJSON(w, http.StatusOK, map[string]any{"moved_count": len(moveIDs)})
+	totalMoved := len(moveFiles) + len(moveSubs)
+	auth.RecordAudit(a.DB, &u.ID, u.Username, "batch_move", "batch", "", fmt.Sprintf("%d 项", totalMoved), "", clientIP(r), "success")
+	middleware.WriteJSON(w, http.StatusOK, map[string]any{"moved_count": totalMoved})
 }
 
 func (a *App) checkFolderUploadTarget(u *auth.User, folderID int64) (int, string, string) {
@@ -664,20 +988,26 @@ func (a *App) checkFolderUploadTarget(u *auth.User, folderID int64) (int, string
 
 func (a *App) loadFileView(u *auth.User, fileID string) (*FileView, error) {
 	var fv FileView
+	var subNull sql.NullInt64
 	err := a.DB.QueryRow(`
-		SELECT fi.id, fi.folder_id, fo.name, fo.visibility, fi.original_name,
+		SELECT fi.id, fi.folder_id, fi.subfolder_id, fo.name, fo.visibility, fi.original_name,
 		       fi.size_bytes, fi.mime_type, fi.sha256, fi.integrity_status,
 		       fi.uploaded_by_name, fi.created_at
 		FROM files fi
 		JOIN folders fo ON fo.id = fi.folder_id
 		WHERE fi.id = ?
 	`, fileID).Scan(
-		&fv.ID, &fv.FolderID, &fv.FolderName, &fv.FolderVisibility, &fv.OriginalName,
+		&fv.ID, &fv.FolderID, &subNull, &fv.FolderName, &fv.FolderVisibility, &fv.OriginalName,
 		&fv.SizeBytes, &fv.MimeType, &fv.SHA256, &fv.IntegrityStatus,
 		&fv.UploadedByName, &fv.CreatedAt,
 	)
 	if err != nil {
 		return nil, err
+	}
+	if subNull.Valid {
+		v := subNull.Int64
+		fv.SubfolderID = &v
+		fv.SubfolderPath = a.buildSubfolderPathString(fv.SubfolderID)
 	}
 	_, perm, err := auth.EffectiveFolderPerm(a.DB, u, fv.FolderID)
 	if err == nil {
@@ -704,17 +1034,17 @@ func validateRenameFilename(raw string) (string, error) {
 	return storage.SanitizeFilename(cleaned), nil
 }
 
-func parseBatchIDs(r *http.Request) ([]string, error) {
+func parseBatchSelection(r *http.Request) ([]string, []int64, error) {
 	ct := r.Header.Get("Content-Type")
 	if strings.Contains(ct, "application/json") {
 		var req fileIDsReq
 		if err := decodeJSON(r, &req); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		return req.FileIDs, nil
+		return req.FileIDs, req.SubfolderIDs, nil
 	}
 	if err := r.ParseForm(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var ids []string
 	for _, raw := range r.Form["file_ids"] {
@@ -725,7 +1055,16 @@ func parseBatchIDs(r *http.Request) ([]string, error) {
 			}
 		}
 	}
-	return ids, nil
+	var subIDs []int64
+	for _, raw := range r.Form["subfolder_ids"] {
+		for _, part := range strings.Split(raw, ",") {
+			p := strings.TrimSpace(part)
+			if v, err := strconv.ParseInt(p, 10, 64); err == nil && v > 0 {
+				subIDs = append(subIDs, v)
+			}
+		}
+	}
+	return ids, subIDs, nil
 }
 
 func escapeLike(s string) string {

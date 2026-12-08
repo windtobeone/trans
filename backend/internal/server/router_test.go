@@ -456,3 +456,296 @@ func TestPermissionsAndPowerLossResumeAndRangeAndSearch(t *testing.T) {
 		t.Fatalf("expected 200 when admin deletes, got %d", adminDel.Code)
 	}
 }
+
+func TestSubfolderTreeFolderUploadAutoRenameAndZip(t *testing.T) {
+	dataDir := t.TempDir()
+	h, closeDB := setupTestServer(t, dataDir, 1024)
+	defer closeDB()
+
+	adminCookies := loginUser(t, h, "admin", "AdminPass123!")
+
+	foldersRec := doJSON(t, h, "GET", "/api/folders", nil, adminCookies)
+	var foldersResp struct {
+		Data []handler.FolderView `json:"data"`
+	}
+	_ = json.Unmarshal(foldersRec.Body.Bytes(), &foldersResp)
+	pubID := foldersResp.Data[0].ID
+
+	// 1. Folder upload with nested relative_path + 0-byte file + duplicate auto-rename
+	docBytes := []byte("hello nested folder document")
+	init1 := doJSON(t, h, "POST", "/api/uploads/init", map[string]any{
+		"folder_id":        pubID,
+		"relative_path":    "ProjectA/docs",
+		"original_name":    "readme.txt",
+		"size_bytes":       len(docBytes),
+		"file_fingerprint": "fp-doc-1",
+	}, adminCookies)
+	if init1.Code != http.StatusCreated {
+		t.Fatalf("nested init1 failed: %d %s", init1.Code, init1.Body.String())
+	}
+	var i1 struct {
+		Data struct {
+			UploadID     string `json:"upload_id"`
+			OriginalName string `json:"original_name"`
+			SubfolderID  *int64 `json:"subfolder_id"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(init1.Body.Bytes(), &i1)
+	if i1.Data.SubfolderID == nil || i1.Data.OriginalName != "readme.txt" {
+		t.Fatalf("unexpected nested init1 response: %+v", i1.Data)
+	}
+
+	req1 := httptest.NewRequest("PUT", fmt.Sprintf("/api/uploads/%s/chunks/0", i1.Data.UploadID), bytes.NewReader(docBytes))
+	req1.Header.Set("X-Chunk-SHA256", shaHex(docBytes))
+	for _, c := range adminCookies {
+		req1.AddCookie(c)
+	}
+	rec1 := httptest.NewRecorder()
+	h.ServeHTTP(rec1, req1)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("chunk upload failed: %d %s", rec1.Code, rec1.Body.String())
+	}
+	comp1 := doJSON(t, h, "POST", fmt.Sprintf("/api/uploads/%s/complete", i1.Data.UploadID), nil, adminCookies)
+	if comp1.Code != http.StatusCreated {
+		t.Fatalf("complete1 failed: %d %s", comp1.Code, comp1.Body.String())
+	}
+
+	// Upload a duplicate filename "readme.txt" into the same ProjectA/docs -> must auto-rename to readme(1).txt
+	docBytes2 := []byte("second version of readme")
+	init2 := doJSON(t, h, "POST", "/api/uploads/init", map[string]any{
+		"folder_id":        pubID,
+		"relative_path":    "ProjectA/docs",
+		"original_name":    "readme.txt",
+		"size_bytes":       len(docBytes2),
+		"file_fingerprint": "fp-doc-2",
+	}, adminCookies)
+	if init2.Code != http.StatusCreated {
+		t.Fatalf("init2 failed: %d %s", init2.Code, init2.Body.String())
+	}
+	var i2 struct {
+		Data struct {
+			UploadID     string `json:"upload_id"`
+			OriginalName string `json:"original_name"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(init2.Body.Bytes(), &i2)
+	if i2.Data.OriginalName != "readme(1).txt" {
+		t.Fatalf("expected auto-renamed readme(1).txt, got %q", i2.Data.OriginalName)
+	}
+	req2 := httptest.NewRequest("PUT", fmt.Sprintf("/api/uploads/%s/chunks/0", i2.Data.UploadID), bytes.NewReader(docBytes2))
+	req2.Header.Set("X-Chunk-SHA256", shaHex(docBytes2))
+	for _, c := range adminCookies {
+		req2.AddCookie(c)
+	}
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("chunk2 upload failed: %d", rec2.Code)
+	}
+	if comp2 := doJSON(t, h, "POST", fmt.Sprintf("/api/uploads/%s/complete", i2.Data.UploadID), nil, adminCookies); comp2.Code != http.StatusCreated {
+		t.Fatalf("complete2 failed: %d %s", comp2.Code, comp2.Body.String())
+	}
+
+	// Upload a 0-byte empty file (.gitkeep) inside ProjectA
+	initZero := doJSON(t, h, "POST", "/api/uploads/init", map[string]any{
+		"folder_id":        pubID,
+		"relative_path":    "ProjectA",
+		"original_name":    ".gitkeep",
+		"size_bytes":       0,
+		"file_fingerprint": "fp-zero",
+	}, adminCookies)
+	if initZero.Code != http.StatusCreated {
+		t.Fatalf("zero-byte init failed: %d %s", initZero.Code, initZero.Body.String())
+	}
+	var iz struct {
+		Data struct {
+			UploadID    string `json:"upload_id"`
+			TotalChunks int    `json:"total_chunks"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(initZero.Body.Bytes(), &iz)
+	if iz.Data.TotalChunks != 0 {
+		t.Fatalf("expected 0 chunks for 0-byte file, got %d", iz.Data.TotalChunks)
+	}
+	if compZ := doJSON(t, h, "POST", fmt.Sprintf("/api/uploads/%s/complete", iz.Data.UploadID), nil, adminCookies); compZ.Code != http.StatusCreated {
+		t.Fatalf("zero-byte complete failed: %d %s", compZ.Code, compZ.Body.String())
+	}
+
+	// 2. List root subfolders -> must see ProjectA with file_count=3 and subfolder_count=1
+	subListRec := doJSON(t, h, "GET", fmt.Sprintf("/api/subfolders?folder_id=%d", pubID), nil, nil)
+	if subListRec.Code != http.StatusOK {
+		t.Fatalf("list subfolders failed: %d %s", subListRec.Code, subListRec.Body.String())
+	}
+	var subListResp struct {
+		Data struct {
+			Subfolders []handler.SubfolderView `json:"subfolders"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(subListRec.Body.Bytes(), &subListResp)
+	if len(subListResp.Data.Subfolders) != 1 || subListResp.Data.Subfolders[0].Name != "ProjectA" || subListResp.Data.Subfolders[0].FileCount != 3 {
+		t.Fatalf("unexpected subfolders list: %+v", subListResp.Data.Subfolders)
+	}
+	projectAID := subListResp.Data.Subfolders[0].ID
+
+	// 3. Batch-download ProjectA -> ZIP must preserve ProjectA/.gitkeep, ProjectA/docs/readme.txt, ProjectA/docs/readme(1).txt
+	zipRec := doJSON(t, h, "POST", "/api/files/batch-download", map[string]any{
+		"subfolder_ids": []int64{projectAID},
+	}, nil)
+	if zipRec.Code != http.StatusOK {
+		t.Fatalf("subfolder batch zip failed: %d %s", zipRec.Code, zipRec.Body.String())
+	}
+	zr, err := zip.NewReader(bytes.NewReader(zipRec.Body.Bytes()), int64(zipRec.Body.Len()))
+	if err != nil {
+		t.Fatalf("read zip: %v", err)
+	}
+	zipNames := map[string]bool{}
+	for _, f := range zr.File {
+		zipNames[f.Name] = true
+	}
+	for _, want := range []string{"ProjectA/.gitkeep", "ProjectA/docs/readme.txt", "ProjectA/docs/readme(1).txt"} {
+		if !zipNames[want] {
+			t.Fatalf("missing %q in zip entries %v", want, zipNames)
+		}
+	}
+
+	// 4. Delete ProjectA recursively -> cleans up all nested files and subfolders
+	delSub := doJSON(t, h, "DELETE", fmt.Sprintf("/api/subfolders/%d", projectAID), nil, adminCookies)
+	if delSub.Code != http.StatusOK {
+		t.Fatalf("delete subfolder failed: %d %s", delSub.Code, delSub.Body.String())
+	}
+	afterSub := doJSON(t, h, "GET", fmt.Sprintf("/api/subfolders?folder_id=%d", pubID), nil, nil)
+	if strings.Contains(afterSub.Body.String(), "ProjectA") {
+		t.Fatalf("ProjectA should be deleted, got %s", afterSub.Body.String())
+	}
+}
+
+func TestPasswordPolicyBruteForceProtectionAndAudit(t *testing.T) {
+	dataDir := t.TempDir()
+	h, closeDB := setupTestServer(t, dataDir, 1024)
+	defer closeDB()
+
+	adminCookies := loginUser(t, h, "admin", "AdminPass123!")
+
+	// 1. Update password policy and brute-force policy
+	updPol := doJSON(t, h, "PUT", "/api/admin/security/policy", map[string]any{
+		"password_policy": map[string]any{
+			"min_length":        8,
+			"require_uppercase": true,
+			"require_lowercase": true,
+			"require_digit":     true,
+			"require_special":   true,
+			"disallow_username": true,
+		},
+		"brute_force_policy": map[string]any{
+			"ip_max_failures":      10,
+			"account_max_failures": 3,
+			"window_minutes":       5,
+			"lock_minutes":         5,
+		},
+	}, adminCookies)
+	if updPol.Code != http.StatusOK {
+		t.Fatalf("update security policy failed: %d %s", updPol.Code, updPol.Body.String())
+	}
+
+	// Verify public password-policy endpoint reflects update
+	polRec := doJSON(t, h, "GET", "/api/system/password-policy", nil, nil)
+	if polRec.Code != http.StatusOK || !strings.Contains(polRec.Body.String(), `"min_length":8`) {
+		t.Fatalf("unexpected password policy response: %d %s", polRec.Code, polRec.Body.String())
+	}
+
+	// 2. Weak password rejected on user creation
+	weakCreate := doJSON(t, h, "POST", "/api/admin/users", map[string]any{
+		"username": "bob",
+		"password": "BobWeak1!", // contains username "bob"
+	}, adminCookies)
+	if weakCreate.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for password containing username, got %d", weakCreate.Code)
+	}
+
+	// Strong password succeeds
+	okCreate := doJSON(t, h, "POST", "/api/admin/users", map[string]any{
+		"username": "bob",
+		"password": "Strong#Pass99",
+	}, adminCookies)
+	if okCreate.Code != http.StatusCreated {
+		t.Fatalf("expected 201 for strong password, got %d %s", okCreate.Code, okCreate.Body.String())
+	}
+
+	// Self-password change also enforces custom policy
+	bobCookies := loginUser(t, h, "bob", "Strong#Pass99")
+	badSelfChange := doJSON(t, h, "PUT", "/api/auth/password", map[string]string{
+		"old_password": "Strong#Pass99",
+		"new_password": "simple123",
+	}, bobCookies)
+	if badSelfChange.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on weak self password change, got %d", badSelfChange.Code)
+	}
+
+	// 3. Account-level brute-force protection works even if attacker rotates X-Forwarded-For from untrusted public IP
+	for i := 0; i < 3; i++ {
+		req := httptest.NewRequest("POST", "/api/auth/login", strings.NewReader(`{"username":"bob","password":"wrong"}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.RemoteAddr = fmt.Sprintf("203.0.113.%d:54321", i+10) // public non-proxy IPs
+		req.Header.Set("X-Forwarded-For", fmt.Sprintf("198.51.100.%d", i+1))
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("attempt %d expected 401, got %d", i, rec.Code)
+		}
+	}
+
+	// 4th attempt from a completely different IP must still be blocked at account level (429)
+	reqBlocked := httptest.NewRequest("POST", "/api/auth/login", strings.NewReader(`{"username":"bob","password":"Strong#Pass99"}`))
+	reqBlocked.Header.Set("Content-Type", "application/json")
+	reqBlocked.RemoteAddr = "203.0.113.99:54321"
+	recBlocked := httptest.NewRecorder()
+	h.ServeHTTP(recBlocked, reqBlocked)
+	if recBlocked.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 account lockout across rotating IPs, got %d %s", recBlocked.Code, recBlocked.Body.String())
+	}
+
+	// 4. Super admin sees lock record and unlocks bob
+	secRec := doJSON(t, h, "GET", "/api/admin/security", nil, adminCookies)
+	if secRec.Code != http.StatusOK || !strings.Contains(secRec.Body.String(), `"target_key":"bob"`) {
+		t.Fatalf("expected bob in security attempts, got %d %s", secRec.Code, secRec.Body.String())
+	}
+	unlockRec := doJSON(t, h, "POST", "/api/admin/security/unlock", map[string]any{
+		"kind":       "account",
+		"target_key": "bob",
+	}, adminCookies)
+	if unlockRec.Code != http.StatusOK {
+		t.Fatalf("unlock failed: %d %s", unlockRec.Code, unlockRec.Body.String())
+	}
+
+	// Bob can log in again immediately after admin unlock
+	_ = loginUser(t, h, "bob", "Strong#Pass99")
+
+	// 5. Audit logs recorded blocked and unlocked events
+	auditRec := doJSON(t, h, "GET", "/api/admin/audit-logs?q=bob", nil, adminCookies)
+	if auditRec.Code != http.StatusOK || !strings.Contains(auditRec.Body.String(), "login_blocked") || !strings.Contains(auditRec.Body.String(), "security_unlock") {
+		t.Fatalf("expected audit logs for bob, got %d %s", auditRec.Code, auditRec.Body.String())
+	}
+
+	// 6. Minimum password length can be customized down to 1 character
+	minOnePol := doJSON(t, h, "PUT", "/api/admin/security/policy", map[string]any{
+		"password_policy": map[string]any{
+			"min_length":        1,
+			"require_uppercase": false,
+			"require_lowercase": false,
+			"require_digit":     false,
+			"require_special":   false,
+			"disallow_username": false,
+		},
+	}, adminCookies)
+	if minOnePol.Code != http.StatusOK || !strings.Contains(minOnePol.Body.String(), `"min_length":1`) {
+		t.Fatalf("expected min_length:1, got %d %s", minOnePol.Code, minOnePol.Body.String())
+	}
+	oneCharUser := doJSON(t, h, "POST", "/api/admin/users", map[string]any{
+		"username": "u1",
+		"password": "a",
+	}, adminCookies)
+	if oneCharUser.Code != http.StatusCreated {
+		t.Fatalf("expected 201 for 1-char password when min_length=1, got %d %s", oneCharUser.Code, oneCharUser.Body.String())
+	}
+	_ = loginUser(t, h, "u1", "a")
+}

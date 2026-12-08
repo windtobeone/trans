@@ -22,7 +22,7 @@
     </template>
 
     <template #right>
-      <div style="display: flex; align-items: center; gap: 10px;">
+      <div style="display: flex; align-items: center; gap: 12px;">
         <va-chip
           v-if="uploadSummary.totalCount > 0"
           size="small"
@@ -38,14 +38,14 @@
         </va-chip>
 
         <va-chip
+          v-if="!isHttps"
           size="small"
-          :color="isHttps ? 'success' : 'warning'"
+          color="warning"
           outline
           style="font-weight: 600;"
         >
-          <ShieldCheck v-if="isHttps" :size="13" style="margin-right: 4px;" />
-          <ShieldAlert v-else :size="13" style="margin-right: 4px;" />
-          {{ isHttps ? 'HTTPS 已加密' : 'HTTP 明文模式' }}
+          <ShieldAlert :size="13" style="margin-right: 4px;" />
+          HTTP 明文模式
         </va-chip>
 
         <va-button
@@ -59,27 +59,48 @@
         </va-button>
 
         <template v-if="user">
-          <va-dropdown placement="bottom-end">
+          <va-dropdown
+            v-model="accountMenuOpen"
+            placement="bottom-end"
+            :offset="[8, 0]"
+          >
             <template #anchor>
-              <va-button preset="secondary" size="small">
-                <UserCheck :size="15" style="margin-right: 6px; color: var(--trans-primary);" />
-                <span>{{ user.username }}</span>
+              <va-button preset="secondary" size="small" class="trans-account-trigger">
+                <UserCheck :size="15" style="color: var(--trans-primary);" />
+                <span class="trans-account-trigger__name">{{ user.username }}</span>
                 <va-badge
                   v-if="user.role === 'super_admin'"
                   text="超管"
                   color="primary"
-                  style="margin-left: 6px;"
                 />
+                <ChevronDown :size="14" class="trans-account-trigger__chevron" />
               </va-button>
             </template>
-            <va-dropdown-content style="min-width: 170px; padding: 6px;">
-              <div style="display: flex; flex-direction: column; gap: 4px;">
-                <va-button preset="plain" size="small" style="justify-content: flex-start;" @click="$emit('open-password')">
-                  <KeyRound :size="14" style="margin-right: 8px;" /> 修改密码
-                </va-button>
-                <va-button preset="plain" size="small" color="danger" style="justify-content: flex-start;" @click="$emit('logout')">
-                  <LogOut :size="14" style="margin-right: 8px;" /> 退出登录
-                </va-button>
+            <va-dropdown-content class="trans-account-dropdown">
+              <div class="trans-account-header">
+                <div class="trans-account-header__name">{{ user.username }}</div>
+                <div class="trans-account-header__role">
+                  {{ user.role === 'super_admin' ? '超级管理员' : '普通用户' }}
+                </div>
+              </div>
+              <div class="trans-account-divider" />
+              <div class="trans-account-actions">
+                <button
+                  type="button"
+                  class="trans-account-item"
+                  @click="handleOpenPassword"
+                >
+                  <KeyRound :size="15" />
+                  <span>修改密码</span>
+                </button>
+                <button
+                  type="button"
+                  class="trans-account-item trans-account-item--danger"
+                  @click="handleLogout"
+                >
+                  <LogOut :size="15" />
+                  <span>退出登录</span>
+                </button>
               </div>
             </va-dropdown-content>
           </va-dropdown>
@@ -96,8 +117,8 @@
 </template>
 
 <script setup lang="ts">
-import { computed } from 'vue'
-import { PanelLeft, ShieldCheck, ShieldAlert, Sun, Moon, UserCheck, KeyRound, LogOut, LogIn, UploadCloud } from 'lucide-vue-next'
+import { computed, ref } from 'vue'
+import { PanelLeft, ShieldAlert, Sun, Moon, UserCheck, ChevronDown, KeyRound, LogOut, LogIn, UploadCloud } from 'lucide-vue-next'
 import type { UserInfo } from '../api/client'
 import { useUploadManager } from '../composables/useUploadManager'
 import { formatSpeed } from '../utils/format'
@@ -107,7 +128,7 @@ defineProps<{
   isDark: boolean
 }>()
 
-defineEmits<{
+const emit = defineEmits<{
   (e: 'toggle-sidebar'): void
   (e: 'toggle-theme'): void
   (e: 'open-login'): void
@@ -116,6 +137,18 @@ defineEmits<{
   (e: 'go-home'): void
   (e: 'jump-to-upload', folderId: number | null): void
 }>()
+
+const accountMenuOpen = ref(false)
+
+function handleOpenPassword() {
+  accountMenuOpen.value = false
+  emit('open-password')
+}
+
+function handleLogout() {
+  accountMenuOpen.value = false
+  emit('logout')
+}
 
 const { summary: uploadSummary } = useUploadManager()
 
@@ -138,3 +171,97 @@ const uploadCapsuleText = computed(() => {
 
 const isHttps = computed(() => typeof window !== 'undefined' && window.location.protocol === 'https:')
 </script>
+
+<style scoped>
+.trans-account-trigger :deep(.va-button__content) {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.trans-account-trigger__name {
+  max-width: 120px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.trans-account-trigger__chevron {
+  color: var(--trans-text-secondary);
+  margin-left: 2px;
+}
+</style>
+
+<style>
+.va-dropdown__content.trans-account-dropdown {
+  min-width: 204px;
+  padding: 6px 0 !important;
+  border-radius: 10px !important;
+  border: 1px solid var(--trans-border) !important;
+  background: var(--trans-bg-surface) !important;
+  box-shadow: 0 10px 28px rgba(41, 40, 36, 0.14) !important;
+}
+
+.trans-account-header {
+  padding: 10px 16px;
+}
+
+.trans-account-header__name {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--trans-text-primary);
+  line-height: 1.35;
+  word-break: break-all;
+}
+
+.trans-account-header__role {
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--trans-text-secondary);
+  line-height: 1.3;
+}
+
+.trans-account-divider {
+  height: 1px;
+  margin: 4px 0;
+  background-color: var(--trans-border);
+}
+
+.trans-account-actions {
+  display: flex;
+  flex-direction: column;
+  padding: 2px 0;
+}
+
+.trans-account-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  box-sizing: border-box;
+  padding: 10px 16px;
+  border: none;
+  background: transparent;
+  color: var(--trans-text-primary);
+  font-size: 14px;
+  font-weight: 400;
+  line-height: 1.4;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.trans-account-item:hover {
+  background-color: var(--trans-sidebar-hover);
+  color: var(--trans-primary);
+}
+
+.trans-account-item--danger {
+  color: var(--trans-danger);
+}
+
+.trans-account-item--danger:hover {
+  background-color: rgba(220, 38, 38, 0.08);
+  color: var(--trans-danger);
+}
+</style>

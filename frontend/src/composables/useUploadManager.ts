@@ -3,6 +3,7 @@ import { api } from '../api/client'
 import HashWorker from '../workers/hash.worker?worker'
 
 export type UploadTaskStatus =
+  | 'queued'
   | 'hashing'
   | 'uploading'
   | 'completing'
@@ -14,6 +15,8 @@ export interface UploadTask {
   localId: string
   uploadId: string | null
   folderId: number
+  subfolderId: number | null
+  relativePath: string
   folderName: string
   username: string
   fileName: string
@@ -28,6 +31,14 @@ export interface UploadTask {
   resumedFromChunkCount: number
   errorMessage: string
 }
+
+export interface EnqueueUploadEntry {
+  file: File
+  relativePath?: string
+}
+
+const MAX_CONCURRENT_FILES = 3
+const MAX_CHUNK_RETRIES = 3
 
 const tasks = ref<UploadTask[]>([])
 const fileMap = new Map<string, File>()
@@ -87,6 +98,62 @@ function chunkByteLength(totalSize: number, chunkSize: number, index: number): n
   return Math.max(0, Math.min(chunkSize, totalSize - start))
 }
 
+async function sleepWithAbort(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) {
+    throw new DOMException('Aborted', 'AbortError')
+  }
+  await new Promise<void>((resolve, reject) => {
+    const timer = window.setTimeout(() => {
+      signal.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    const onAbort = () => {
+      window.clearTimeout(timer)
+      reject(new DOMException('Aborted', 'AbortError'))
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+async function uploadChunkWithRetry(
+  uploadId: string,
+  idx: number,
+  blob: Blob,
+  sha256: string,
+  signal: AbortSignal,
+  onProgress: (loadedBytes: number) => void,
+) {
+  let attempt = 0
+  while (true) {
+    try {
+      return await api.uploadChunk(uploadId, idx, blob, sha256, signal, onProgress)
+    } catch (err: any) {
+      if (err?.name === 'AbortError' || signal.aborted) {
+        throw err
+      }
+      const isRetryable = err?.code === 'NETWORK_ERROR' || err?.status === 0 || (err?.status >= 500 && err?.status < 600)
+      attempt++
+      if (!isRetryable || attempt >= MAX_CHUNK_RETRIES) {
+        throw err
+      }
+      await sleepWithAbort(400 * Math.pow(2, attempt - 1), signal)
+    }
+  }
+}
+
+function pumpUploadQueue() {
+  const activeCount = tasks.value.filter(
+    (t) => t.status === 'hashing' || t.status === 'uploading' || t.status === 'completing',
+  ).length
+  const slots = MAX_CONCURRENT_FILES - activeCount
+  if (slots <= 0) return
+
+  const queued = tasks.value.filter((t) => t.status === 'queued' && fileMap.has(t.localId))
+  for (let i = 0; i < Math.min(slots, queued.length); i++) {
+    void runUploadTask(queued[i])
+  }
+}
+
 async function runUploadTask(task: UploadTask) {
   const file = fileMap.get(task.localId)
   if (!file) return
@@ -105,6 +172,8 @@ async function runUploadTask(task: UploadTask) {
 
     const init = await api.initUpload({
       folder_id: task.folderId,
+      subfolder_id: task.subfolderId,
+      relative_path: task.relativePath || undefined,
       original_name: file.name,
       size_bytes: file.size,
       file_fingerprint: fingerprint,
@@ -112,6 +181,8 @@ async function runUploadTask(task: UploadTask) {
     if (abortCtrl.signal.aborted) return
 
     task.uploadId = init.upload_id
+    task.fileName = init.original_name || task.fileName
+    task.subfolderId = init.subfolder_id ?? task.subfolderId
     task.chunkSize = init.chunk_size
     task.totalChunks = init.total_chunks
     const uploadedSet = new Set<number>(init.uploaded_chunks || [])
@@ -175,7 +246,7 @@ async function runUploadTask(task: UploadTask) {
 
         try {
           inFlightBytes.set(idx, 0)
-          await api.uploadChunk(
+          await uploadChunkWithRetry(
             init.upload_id,
             idx,
             blob,
@@ -197,9 +268,11 @@ async function runUploadTask(task: UploadTask) {
       }
     }
 
-    await Promise.all(
-      Array.from({ length: Math.min(concurrency, Math.max(1, pendingIndices.length)) }, workerLoop),
-    )
+    if (pendingIndices.length > 0) {
+      await Promise.all(
+        Array.from({ length: Math.min(concurrency, pendingIndices.length) }, workerLoop),
+      )
+    }
 
     if (task.status !== 'uploading' || abortCtrl.signal.aborted) return
 
@@ -217,15 +290,18 @@ async function runUploadTask(task: UploadTask) {
     fileMap.delete(task.localId)
     abortMap.delete(task.localId)
     tasks.value = tasks.value.filter((t) => t.localId !== task.localId)
+    pumpUploadQueue()
   } catch (err: any) {
     if (err?.name === 'AbortError' || (task.status as UploadTaskStatus) === 'paused' || abortCtrl.signal.aborted) {
+      pumpUploadQueue()
       return
     }
     task.status = 'error'
     task.speedBytesPerSec = 0
     task.etaSeconds = 0
     task.errorMessage = err?.message || '上传失败'
-    onNotifyHandler?.(`"${file.name}" 上传失败: ${task.errorMessage}`, 'danger')
+    onNotifyHandler?.(`"${task.fileName}" 上传失败: ${task.errorMessage}`, 'danger')
+    pumpUploadQueue()
   }
 }
 
@@ -233,7 +309,7 @@ export function useUploadManager() {
   const summary = computed(() => {
     const all = tasks.value
     const activeTasks = all.filter(
-      (t) => t.status === 'hashing' || t.status === 'uploading' || t.status === 'completing',
+      (t) => t.status === 'queued' || t.status === 'hashing' || t.status === 'uploading' || t.status === 'completing',
     )
     const pausedCount = all.filter((t) => t.status === 'paused').length
     const interruptedCount = all.filter((t) => t.status === 'interrupted').length
@@ -264,18 +340,18 @@ export function useUploadManager() {
     onNotifyHandler = handlers.onNotify ?? null
   }
 
-  function enqueueFiles(
-    fileList: FileList | File[],
+  function enqueueEntries(
+    entries: EnqueueUploadEntry[],
     folderId: number,
     folderName: string,
+    subfolderId: number | null = null,
     username = '当前用户',
   ) {
-    const files = Array.from(fileList)
-    for (const f of files) {
-      if (f.size <= 0) {
-        onNotifyHandler?.(`文件 "${f.name}" 为空文件（0 字节），不支持上传`, 'warning')
-        continue
-      }
+    for (const entry of entries) {
+      const f = entry.file
+      const relPath = (entry.relativePath || '').trim()
+      if (f.size < 0) continue
+
       const existingInterrupted = tasks.value.find(
         (t) =>
           t.status === 'interrupted' &&
@@ -285,7 +361,7 @@ export function useUploadManager() {
       )
       if (existingInterrupted) {
         fileMap.set(existingInterrupted.localId, f)
-        void runUploadTask(existingInterrupted)
+        existingInterrupted.status = 'queued'
         continue
       }
 
@@ -293,6 +369,8 @@ export function useUploadManager() {
         localId: `loc-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
         uploadId: null,
         folderId,
+        subfolderId,
+        relativePath: relPath,
         folderName,
         username,
         fileName: f.name,
@@ -301,16 +379,35 @@ export function useUploadManager() {
         totalChunks: 0,
         uploadedCount: 0,
         uploadedBytes: 0,
-        status: 'hashing',
+        status: 'queued',
         speedBytesPerSec: 0,
         etaSeconds: 0,
         resumedFromChunkCount: 0,
         errorMessage: '',
       })
       fileMap.set(task.localId, f)
-      tasks.value.unshift(task)
-      void runUploadTask(task)
+      tasks.value.push(task)
     }
+    pumpUploadQueue()
+  }
+
+  function enqueueFiles(
+    fileList: FileList | File[],
+    folderId: number,
+    folderName: string,
+    subfolderId: number | null = null,
+    username = '当前用户',
+  ) {
+    const entries: EnqueueUploadEntry[] = Array.from(fileList).map((file) => {
+      const rel = (file as File & { webkitRelativePath?: string }).webkitRelativePath || ''
+      let dirPath = ''
+      if (rel && rel.includes('/')) {
+        const idx = rel.lastIndexOf('/')
+        dirPath = idx > 0 ? rel.slice(0, idx) : ''
+      }
+      return { file, relativePath: dirPath }
+    })
+    enqueueEntries(entries, folderId, folderName, subfolderId, username)
   }
 
   async function syncActiveFromServer() {
@@ -332,6 +429,8 @@ export function useUploadManager() {
               localId: `srv-${item.upload_id}`,
               uploadId: item.upload_id,
               folderId: item.folder_id,
+              subfolderId: null,
+              relativePath: '',
               folderName: item.folder_name,
               username: item.username,
               fileName: item.original_name,
@@ -366,6 +465,7 @@ export function useUploadManager() {
     task.speedBytesPerSec = 0
     task.etaSeconds = 0
     abortMap.get(task.localId)?.abort()
+    pumpUploadQueue()
   }
 
   function resumeTask(task: UploadTask, pickedFile?: File) {
@@ -373,7 +473,8 @@ export function useUploadManager() {
       fileMap.set(task.localId, pickedFile)
     }
     if (!fileMap.has(task.localId)) return
-    void runUploadTask(task)
+    task.status = 'queued'
+    pumpUploadQueue()
   }
 
   async function cancelTask(task: UploadTask) {
@@ -388,6 +489,7 @@ export function useUploadManager() {
       }
     }
     tasks.value = tasks.value.filter((t) => t.localId !== task.localId)
+    pumpUploadQueue()
   }
 
   function clearAllOnLogout() {
@@ -403,6 +505,7 @@ export function useUploadManager() {
     tasks,
     summary,
     setHandlers,
+    enqueueEntries,
     enqueueFiles,
     syncActiveFromServer,
     hasLocalFile,

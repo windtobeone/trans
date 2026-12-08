@@ -13,7 +13,7 @@
         position: fixed;
         inset: 56px 0 0 0;
         z-index: 800;
-        background: rgba(243, 241, 236, 0.88);
+        background: var(--trans-drag-overlay);
         backdrop-filter: blur(4px);
         display: flex;
         align-items: center;
@@ -33,10 +33,10 @@
       >
         <UploadCloud :size="44" style="color: var(--trans-primary); margin-bottom: 12px;" />
         <div style="font-size: 18px; font-weight: 700; margin-bottom: 6px;">
-          {{ canUploadTarget ? `松开以上传至「${uploadTargetFolder?.name}」` : '当前目录没有上传权限' }}
+          {{ canUploadTarget ? `松开以上传至「${uploadLocationLabel}」` : '当前目录没有上传权限' }}
         </div>
         <div style="font-size: 13px; color: var(--trans-text-secondary);">
-          {{ canUploadTarget ? '支持最大 20 GB 单文件分片校验与断电续传' : '请先登录或切换至有上传权限的目录' }}
+          {{ canUploadTarget ? '支持文件与多级文件夹拖拽、同名自动重命名与断电续传' : '请先登录或切换至有上传权限的目录' }}
         </div>
       </div>
     </div>
@@ -77,15 +77,15 @@
 
         <!-- Primary Upload & Batch Actions -->
         <div class="trans-workspace-actions">
-          <va-button-group v-if="selectedFiles.length > 0" preset="secondary">
+          <va-button-group v-if="totalSelectedCount > 0" preset="secondary">
             <va-button color="primary" size="small" @click="batchDownload">
-              <Download :size="14" style="margin-right: 5px;" /> 打包下载 ({{ selectedFiles.length }})
+              <Download :size="14" style="margin-right: 5px;" /> 打包下载 ({{ totalSelectedCount }})
             </va-button>
             <va-button
               v-if="canBatchMove"
               color="primary"
               size="small"
-              @click="openMoveModal(selectedFiles)"
+              @click="openMoveModal(selectedFiles, selectedSubfolders)"
             >
               <FolderInput :size="14" style="margin-right: 5px;" /> 移动到
             </va-button>
@@ -99,14 +99,55 @@
             </va-button>
           </va-button-group>
 
-          <va-button
-            v-if="currentFolder?.permissions.can_upload"
-            color="primary"
-            @click="triggerFilePicker(currentFolder.id)"
-          >
-            <Upload :size="15" style="margin-right: 6px;" /> 上传文件
-          </va-button>
+          <template v-if="currentFolder?.permissions.can_upload && !isCrossFolderSearch">
+            <va-button
+              preset="secondary"
+              size="small"
+              @click="openCreateSubfolderModal"
+            >
+              <FolderPlus :size="15" style="margin-right: 5px;" /> 新建文件夹
+            </va-button>
+            <va-button
+              preset="secondary"
+              size="small"
+              @click="triggerFolderPicker(currentFolder.id)"
+            >
+              <FolderUp :size="15" style="margin-right: 5px;" /> 上传文件夹
+            </va-button>
+            <va-button
+              color="primary"
+              size="small"
+              @click="triggerFilePicker(currentFolder.id)"
+            >
+              <Upload :size="15" style="margin-right: 5px;" /> 上传文件
+            </va-button>
+          </template>
         </div>
+      </div>
+
+      <!-- Breadcrumb Navigation Bar (shown inside subfolders) -->
+      <div v-if="!isCrossFolderSearch && !hasSearchQuery && breadcrumbs.length > 1" class="trans-breadcrumbs">
+        <button
+          type="button"
+          class="trans-crumb-back"
+          title="返回上一级"
+          @click="goParentBreadcrumb"
+        >
+          <CornerLeftUp :size="14" />
+          <span>上一级</span>
+        </button>
+        <span class="trans-crumb-divider">|</span>
+        <template v-for="(crumb, idx) in breadcrumbs" :key="crumb.id ?? 'root'">
+          <ChevronRight v-if="idx > 0" :size="14" style="color: var(--trans-text-secondary); flex-shrink: 0;" />
+          <button
+            type="button"
+            class="trans-crumb-btn"
+            :class="{ 'trans-crumb-btn--active': idx === breadcrumbs.length - 1 }"
+            @click="emit('select-subfolder', crumb.id)"
+          >
+            {{ crumb.name }}
+          </button>
+        </template>
       </div>
 
       <!-- Search + Optional Cross-Folder Scope Toggle + ButtonToggle Time Filter -->
@@ -181,8 +222,8 @@
               <ArrowDown v-else-if="sortBy === 'original_name' && sortOrder === 'desc'" :size="13" class="trans-sort-active" />
               <ArrowUpDown v-else :size="13" class="trans-sort-idle" />
             </button>
-            <span v-if="selectedFiles.length > 0" class="trans-selection-pill">
-              已选中 {{ selectedFiles.length }} 个文件
+            <span v-if="totalSelectedCount > 0" class="trans-selection-pill">
+              已选中 {{ totalSelectedCount }} 项
             </span>
           </div>
         </template>
@@ -200,7 +241,7 @@
 
         <template #header(file_type)>
           <div class="trans-th-slot">
-            <span>{{ isCrossFolderSearch ? '类型 · 目录' : '类型' }}</span>
+            <span>{{ isCrossFolderSearch || hasSearchQuery ? '类型 · 路径' : '类型' }}</span>
           </div>
         </template>
 
@@ -215,20 +256,42 @@
           </div>
         </template>
 
-        <!-- File Name + Inline Hover Actions -->
+        <!-- File / Subfolder Name + Inline Hover Actions -->
         <template #cell(original_name)="{ rowData }">
           <div class="trans-name-cell">
-            <div class="trans-name-main">
+            <div
+              class="trans-name-main"
+              :style="rowData.row_kind === 'subfolder' ? { cursor: 'pointer' } : undefined"
+              @click="rowData.row_kind === 'subfolder' && emit('select-subfolder', rowData.subfolder.id)"
+            >
               <UploadCloud
                 v-if="rowData.row_kind === 'upload'"
                 :size="17"
                 style="color: var(--trans-primary); flex-shrink: 0;"
               />
+              <Folder
+                v-else-if="rowData.row_kind === 'subfolder'"
+                :size="17"
+                style="color: var(--trans-warning); flex-shrink: 0;"
+              />
               <FileArchive v-else-if="isArchive(rowData.original_name)" :size="17" style="color: var(--trans-warning); flex-shrink: 0;" />
               <FileText v-else :size="17" style="color: var(--trans-primary); flex-shrink: 0;" />
 
-              <span class="trans-file-name" :title="rowData.original_name">
+              <span
+                class="trans-file-name"
+                :style="rowData.row_kind === 'subfolder' ? { fontWeight: 600 } : undefined"
+                :title="rowData.original_name"
+              >
                 {{ rowData.original_name }}
+              </span>
+
+              <span
+                v-if="rowData.row_kind === 'upload' && rowData.task.relativePath"
+                class="trans-folder-tag"
+                style="flex-shrink: 0;"
+                :title="`目标子路径：${rowData.task.relativePath}`"
+              >
+                /{{ rowData.task.relativePath }}
               </span>
 
               <span
@@ -279,6 +342,84 @@
               </button>
             </div>
 
+            <!-- Subfolder hover/selected quick actions -->
+            <div
+              v-else-if="rowData.row_kind === 'subfolder'"
+              class="trans-row-actions"
+              :class="{ 'trans-row-actions--open': activeMenuId === rowData.id }"
+            >
+              <button
+                v-if="rowData.can_download"
+                type="button"
+                class="trans-icon-btn"
+                title="打包下载文件夹"
+                @click.stop="api.triggerBatchDownload([], [rowData.subfolder.id])"
+              >
+                <Download :size="15" />
+              </button>
+              <button
+                v-if="rowData.can_delete"
+                type="button"
+                class="trans-icon-btn trans-icon-btn--danger"
+                title="删除文件夹"
+                @click.stop="confirmDeleteSubfolder(rowData.subfolder)"
+              >
+                <Trash2 :size="15" />
+              </button>
+              <va-dropdown
+                placement="bottom-end"
+                :model-value="activeMenuId === rowData.id"
+                @update:model-value="(open: boolean) => (activeMenuId = open ? rowData.id : null)"
+              >
+                <template #anchor>
+                  <button type="button" class="trans-icon-btn" title="更多操作" @click.stop>
+                    <MoreHorizontal :size="16" />
+                  </button>
+                </template>
+                <va-dropdown-content class="trans-more-dropdown">
+                  <button
+                    type="button"
+                    class="trans-dropdown-item"
+                    @click="activeMenuId = null; emit('select-subfolder', rowData.subfolder.id)"
+                  >
+                    打开文件夹
+                  </button>
+                  <button
+                    v-if="rowData.can_download"
+                    type="button"
+                    class="trans-dropdown-item"
+                    @click="activeMenuId = null; api.triggerBatchDownload([], [rowData.subfolder.id])"
+                  >
+                    打包下载 ZIP
+                  </button>
+                  <button
+                    v-if="rowData.can_delete"
+                    type="button"
+                    class="trans-dropdown-item"
+                    @click="activeMenuId = null; openMoveModal([], [rowData.subfolder])"
+                  >
+                    移动到
+                  </button>
+                  <button
+                    v-if="rowData.can_delete"
+                    type="button"
+                    class="trans-dropdown-item"
+                    @click="activeMenuId = null; openRenameSubfolderModal(rowData.subfolder)"
+                  >
+                    重命名
+                  </button>
+                  <button
+                    v-if="rowData.can_delete"
+                    type="button"
+                    class="trans-dropdown-item trans-dropdown-item--danger"
+                    @click="activeMenuId = null; confirmDeleteSubfolder(rowData.subfolder)"
+                  >
+                    删除文件夹
+                  </button>
+                </va-dropdown-content>
+              </va-dropdown>
+            </div>
+
             <!-- Formal file hover/selected quick actions -->
             <div
               v-else
@@ -323,7 +464,7 @@
                     v-if="canMoveFile(rowData)"
                     type="button"
                     class="trans-dropdown-item"
-                    @click="activeMenuId = null; openMoveModal([rowData])"
+                    @click="activeMenuId = null; openMoveModal([rowData], [])"
                   >
                     移动到
                   </button>
@@ -383,6 +524,9 @@
           <span v-if="rowData.row_kind === 'upload'" class="tabular-nums" style="white-space: nowrap; font-size: 13px;">
             {{ formatBytes(rowData.uploaded_bytes) }} / {{ formatBytes(rowData.size_bytes) }}
           </span>
+          <span v-else-if="rowData.row_kind === 'subfolder'" class="tabular-nums" style="white-space: nowrap; font-size: 13px; color: var(--trans-text-secondary);">
+            {{ rowData.size_bytes > 0 ? formatBytes(rowData.size_bytes) : '-' }}
+          </span>
           <span v-else class="tabular-nums" style="white-space: nowrap; font-size: 13px;">
             {{ formatBytes(rowData.size_bytes) }}
           </span>
@@ -395,7 +539,11 @@
               class="tabular-nums"
               style="display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; margin-bottom: 4px;"
             >
-              <template v-if="rowData.task.status === 'uploading'">
+              <template v-if="rowData.task.status === 'queued'">
+                <span style="color: var(--trans-text-secondary); font-weight: 600;">队列等待中...</span>
+                <span style="color: var(--trans-text-secondary);">排队</span>
+              </template>
+              <template v-else-if="rowData.task.status === 'uploading'">
                 <span style="color: var(--trans-primary); font-weight: 600;">
                   {{ formatSpeed(rowData.task.speedBytesPerSec) }}
                 </span>
@@ -434,16 +582,21 @@
               size="small"
             />
           </div>
+          <div v-else-if="rowData.row_kind === 'subfolder'" style="display: flex; align-items: center; gap: 6px; white-space: nowrap;">
+            <span style="font-size: 13px; color: var(--trans-text-secondary);">
+              文件夹 · {{ rowData.subfolder.file_count }} 文件<template v-if="rowData.subfolder.subfolder_count > 0"> / {{ rowData.subfolder.subfolder_count }} 子目录</template>
+            </span>
+          </div>
           <div v-else style="display: flex; align-items: center; gap: 6px; white-space: nowrap;">
             <span style="font-size: 13px; color: var(--trans-text-secondary);">
               {{ formatFileType(rowData.original_name) }}
             </span>
             <span
-              v-if="isCrossFolderSearch"
+              v-if="isCrossFolderSearch || (hasSearchQuery && rowData.subfolder_path)"
               class="trans-folder-tag"
-              :title="`所属目录：${rowData.folder_name}`"
+              :title="`所属路径：${rowData.folder_name}${rowData.subfolder_path ? ' / ' + rowData.subfolder_path : ''}`"
             >
-              {{ rowData.folder_name }}
+              {{ isCrossFolderSearch ? rowData.folder_name : '' }}{{ isCrossFolderSearch && rowData.subfolder_path ? ' / ' : '' }}{{ rowData.subfolder_path || '' }}
             </span>
           </div>
         </template>
@@ -451,7 +604,8 @@
         <!-- Created At / Upload Percentage Column -->
         <template #cell(created_at)="{ rowData }">
           <span v-if="rowData.row_kind === 'upload'" class="tabular-nums" style="color: var(--trans-text-secondary); font-size: 12px; white-space: nowrap;">
-            <template v-if="rowData.task.status === 'hashing'">准备中</template>
+            <template v-if="rowData.task.status === 'queued'">等待中</template>
+            <template v-else-if="rowData.task.status === 'hashing'">准备中</template>
             <template v-else-if="rowData.task.status === 'completing'">校验落盘</template>
             <template v-else-if="rowData.task.status === 'error'">上传失败</template>
             <template v-else>{{ uploadPct(rowData.task) }}%</template>
@@ -497,6 +651,16 @@
     />
 
     <input
+      ref="folderInputRef"
+      type="file"
+      webkitdirectory
+      directory
+      multiple
+      style="display: none;"
+      @change="onFolderSelected"
+    />
+
+    <input
       ref="resumeInputRef"
       type="file"
       style="display: none;"
@@ -518,10 +682,13 @@
           </div>
 
           <div class="trans-detail-label">所属目录</div>
-          <div class="trans-detail-value">
+          <div class="trans-detail-value" style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
             <va-chip size="small" :color="detailTarget.folder_visibility === 'public' ? 'success' : 'warning'" outline>
               {{ detailTarget.folder_name }}
             </va-chip>
+            <span v-if="detailTarget.subfolder_path" style="font-size: 12px; color: var(--trans-text-secondary);">
+              / {{ detailTarget.subfolder_path }}
+            </span>
           </div>
 
           <div class="trans-detail-label">文件大小</div>
@@ -578,21 +745,46 @@
       </template>
     </va-modal>
 
-    <!-- Rename Modal -->
+    <!-- Create Subfolder Modal -->
+    <va-modal v-model="createSubfolderModalOpen" hide-default-actions allow-body-scroll size="small">
+      <div style="display: flex; align-items: center; gap: 8px; margin-bottom: 12px;">
+        <FolderPlus :size="17" style="color: var(--trans-primary);" />
+        <h3 style="margin: 0; font-size: 17px; font-weight: 700;">新建子文件夹</h3>
+      </div>
+      <p style="margin: 0 0 10px; font-size: 12px; color: var(--trans-text-secondary);">
+        将在「{{ uploadLocationLabel }}」下创建子文件夹，自动继承所属空间权限。
+      </p>
+      <input
+        ref="newSubfolderInputRef"
+        v-model="newSubfolderName"
+        type="text"
+        class="trans-rename-input"
+        placeholder="输入子文件夹名称"
+        @keydown.enter.prevent="executeCreateSubfolder"
+      />
+      <div style="display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px;">
+        <va-button preset="secondary" @click="createSubfolderModalOpen = false">取消</va-button>
+        <va-button color="primary" :loading="creatingSubfolder" @click="executeCreateSubfolder">创建</va-button>
+      </div>
+    </va-modal>
+
+    <!-- Rename Modal (File or Subfolder) -->
     <va-modal v-model="renameModalOpen" hide-default-actions allow-body-scroll size="small">
       <div style="display: flex; align-items: center; gap: 8px; margin-bottom: 12px;">
         <Pencil :size="17" style="color: var(--trans-primary);" />
-        <h3 style="margin: 0; font-size: 17px; font-weight: 700;">重命名文件</h3>
+        <h3 style="margin: 0; font-size: 17px; font-weight: 700;">
+          {{ renameKind === 'subfolder' ? '重命名文件夹' : '重命名文件' }}
+        </h3>
       </div>
       <p style="margin: 0 0 10px; font-size: 12px; color: var(--trans-text-secondary);">
-        仅修改文件名与类型识别，不会拷贝或改动磁盘上的物理文件。
+        {{ renameKind === 'subfolder' ? '修改当前子文件夹名称，内部文件保持不变。' : '仅修改文件名与类型识别，不会拷贝或改动磁盘上的物理文件。' }}
       </p>
       <input
         ref="renameInputRef"
         v-model="renameInput"
         type="text"
         class="trans-rename-input"
-        placeholder="输入新的文件名（含扩展名）"
+        :placeholder="renameKind === 'subfolder' ? '输入新的文件夹名称' : '输入新的文件名（含扩展名）'"
         @keydown.enter.prevent="executeRename"
       />
       <div style="display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px;">
@@ -601,55 +793,95 @@
       </div>
     </va-modal>
 
-    <!-- Move File(s) Modal -->
+    <!-- Move File(s) / Subfolder(s) Modal -->
     <va-modal v-model="moveModalOpen" hide-default-actions allow-body-scroll size="small">
       <div style="display: flex; align-items: center; gap: 8px; margin-bottom: 10px;">
         <FolderInput :size="17" style="color: var(--trans-primary);" />
         <h3 style="margin: 0; font-size: 17px; font-weight: 700;">
-          {{ moveTargets.length > 1 ? `批量移动 ${moveTargets.length} 个文件` : '移动文件' }}
+          {{ moveTotalCount > 1 ? `批量移动 ${moveTotalCount} 项` : '移动位置' }}
         </h3>
       </div>
-      <p style="margin: 0 0 12px; font-size: 12px; color: var(--trans-text-secondary); word-break: break-all;">
-        {{ moveTargets.length === 1 ? `将「${moveTargets[0].original_name}」移动到：` : '选择目标目录（仅展示您拥有上传权限的目录）：' }}
+      <p style="margin: 0 0 10px; font-size: 12px; color: var(--trans-text-secondary); word-break: break-all;">
+        {{ moveSummaryLabel }}
       </p>
-      <div style="display: flex; flex-direction: column; gap: 6px; max-height: 240px; overflow-y: auto;">
+
+      <!-- Root Spaces -->
+      <div v-if="moveTargetFolderId == null" style="display: flex; flex-direction: column; gap: 6px; max-height: 260px; overflow-y: auto;">
         <button
           v-for="uf in uploadableFolders"
           :key="uf.id"
           type="button"
           class="trans-move-folder-item"
-          :class="{
-            'trans-move-folder-item--active': moveTargetFolderId === uf.id,
-            'trans-move-folder-item--disabled': isSameFolderForAllTargets(uf.id),
-          }"
-          :disabled="isSameFolderForAllTargets(uf.id)"
-          @click="moveTargetFolderId = uf.id"
+          @click="enterMoveRootFolder(uf.id)"
         >
           <div style="display: flex; align-items: center; gap: 8px;">
             <FolderInput :size="15" />
             <span style="font-weight: 600;">{{ uf.name }}</span>
           </div>
           <span style="font-size: 11px; color: var(--trans-text-secondary);">
-            {{ isSameFolderForAllTargets(uf.id) ? '当前所在目录' : (uf.visibility === 'public' ? '公开' : '私有') }}
+            {{ uf.visibility === 'public' ? '公开' : '私有' }} · 进入选择
           </span>
         </button>
       </div>
+
+      <!-- Drill-down into chosen root space & subfolders -->
+      <div v-else>
+        <div class="trans-move-crumb-bar">
+          <button type="button" class="trans-crumb-back" @click="moveTargetFolderId = null; moveTargetSubfolderId = null; moveSubfolders = []">
+            所有空间
+          </button>
+          <template v-for="(mc, idx) in moveBreadcrumbs" :key="mc.id ?? 'mroot'">
+            <ChevronRight :size="13" style="color: var(--trans-text-secondary);" />
+            <button
+              type="button"
+              class="trans-crumb-btn"
+              :class="{ 'trans-crumb-btn--active': idx === moveBreadcrumbs.length - 1 }"
+              @click="loadMoveSubfolders(moveTargetFolderId!, mc.id)"
+            >
+              {{ mc.name }}
+            </button>
+          </template>
+        </div>
+        <div style="display: flex; flex-direction: column; gap: 6px; max-height: 210px; overflow-y: auto; margin-top: 8px;">
+          <div v-if="moveSubfolders.length === 0" style="padding: 18px; text-align: center; font-size: 12px; color: var(--trans-text-secondary);">
+            此目录下暂无子文件夹，可直接点击下方「移动到此处」
+          </div>
+          <button
+            v-for="ms in moveSubfolders"
+            :key="ms.id"
+            type="button"
+            class="trans-move-folder-item"
+            :class="{ 'trans-move-folder-item--disabled': isMoveSubfolderDisabled(ms.id) }"
+            :disabled="isMoveSubfolderDisabled(ms.id)"
+            @click="loadMoveSubfolders(moveTargetFolderId!, ms.id)"
+          >
+            <div style="display: flex; align-items: center; gap: 8px;">
+              <Folder :size="15" style="color: var(--trans-warning);" />
+              <span style="font-weight: 500;">{{ ms.name }}</span>
+            </div>
+            <span style="font-size: 11px; color: var(--trans-text-secondary);">
+              {{ isMoveSubfolderDisabled(ms.id) ? '不可选' : '进入' }}
+            </span>
+          </button>
+        </div>
+      </div>
+
       <div style="display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px;">
         <va-button preset="secondary" @click="moveModalOpen = false">取消</va-button>
         <va-button
           color="primary"
           :loading="moving"
-          :disabled="moveTargetFolderId == null"
+          :disabled="moveTargetFolderId == null || isSameLocationForAllTargets"
           @click="executeMove"
         >
-          确认移动
+          {{ isSameLocationForAllTargets ? '已在当前目录' : '移动到此处' }}
         </va-button>
       </div>
     </va-modal>
 
     <!-- Delete confirmation modal -->
     <va-modal v-model="deleteModalOpen" hide-default-actions allow-body-scroll size="small">
-      <h3 style="margin: 0 0 8px; font-size: 17px;">确认删除文件？</h3>
+      <h3 style="margin: 0 0 8px; font-size: 17px;">确认删除？</h3>
       <p style="margin: 0 0 18px; font-size: 13px; color: var(--trans-text-secondary);">
         {{ deleteTargetLabel }} 删除后物理文件将被立即清理且不可恢复。
       </p>
@@ -682,7 +914,7 @@
             v-if="canMoveFile(contextMenu.row)"
             type="button"
             class="trans-context-item"
-            @click="runContextAction(() => openMoveModal([contextMenu.row as FormalRow]))"
+            @click="runContextAction(() => openMoveModal([contextMenu.row as FormalRow], []))"
           >
             <FolderInput :size="15" />
             <span>移动到</span>
@@ -721,7 +953,7 @@
             <span>复制 SHA-256</span>
           </button>
 
-          <template v-if="selectedFiles.length > 1 && selectedIdSet.has(contextMenu.row.id)">
+          <template v-if="totalSelectedCount > 1 && selectedIdSet.has(contextMenu.row.id)">
             <div class="trans-context-divider" />
             <button
               type="button"
@@ -729,16 +961,16 @@
               @click="runContextAction(() => batchDownload())"
             >
               <Download :size="15" />
-              <span>打包下载已选 ({{ selectedFiles.length }})</span>
+              <span>打包下载已选 ({{ totalSelectedCount }})</span>
             </button>
             <button
               v-if="canBatchMove"
               type="button"
               class="trans-context-item"
-              @click="runContextAction(() => openMoveModal(selectedFiles))"
+              @click="runContextAction(() => openMoveModal(selectedFiles, selectedSubfolders))"
             >
               <FolderInput :size="15" />
-              <span>批量移动到 ({{ selectedFiles.length }})</span>
+              <span>批量移动到 ({{ totalSelectedCount }})</span>
             </button>
             <button
               v-if="canBatchDelete"
@@ -747,7 +979,7 @@
               @click="runContextAction(() => confirmBatchDelete())"
             >
               <Trash2 :size="15" />
-              <span>批量删除 ({{ selectedFiles.length }})</span>
+              <span>批量删除 ({{ totalSelectedCount }})</span>
             </button>
           </template>
           <template v-else-if="contextMenu.row.can_delete">
@@ -759,6 +991,55 @@
             >
               <Trash2 :size="15" />
               <span>删除</span>
+            </button>
+          </template>
+        </template>
+
+        <template v-else-if="contextMenu.row.row_kind === 'subfolder'">
+          <button
+            type="button"
+            class="trans-context-item"
+            @click="runContextAction(() => emit('select-subfolder', (contextMenu.row as SubfolderRow).subfolder.id))"
+          >
+            <Folder :size="15" />
+            <span>打开文件夹</span>
+          </button>
+          <button
+            v-if="contextMenu.row.can_download"
+            type="button"
+            class="trans-context-item"
+            @click="runContextAction(() => api.triggerBatchDownload([], [(contextMenu.row as SubfolderRow).subfolder.id]))"
+          >
+            <Download :size="15" />
+            <span>打包下载 ZIP</span>
+          </button>
+          <button
+            v-if="contextMenu.row.can_delete"
+            type="button"
+            class="trans-context-item"
+            @click="runContextAction(() => openMoveModal([], [(contextMenu.row as SubfolderRow).subfolder]))"
+          >
+            <FolderInput :size="15" />
+            <span>移动到</span>
+          </button>
+          <button
+            v-if="contextMenu.row.can_delete"
+            type="button"
+            class="trans-context-item"
+            @click="runContextAction(() => openRenameSubfolderModal((contextMenu.row as SubfolderRow).subfolder))"
+          >
+            <Pencil :size="15" />
+            <span>重命名</span>
+          </button>
+          <template v-if="contextMenu.row.can_delete">
+            <div class="trans-context-divider" />
+            <button
+              type="button"
+              class="trans-context-item trans-context-item--danger"
+              @click="runContextAction(() => confirmDeleteSubfolder((contextMenu.row as SubfolderRow).subfolder))"
+            >
+              <Trash2 :size="15" />
+              <span>删除文件夹</span>
             </button>
           </template>
         </template>
@@ -811,6 +1092,11 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   UploadCloud,
   Upload,
+  FolderUp,
+  FolderPlus,
+  Folder,
+  ChevronRight,
+  CornerLeftUp,
   Download,
   Trash2,
   Search,
@@ -829,22 +1115,31 @@ import {
   Play,
   X,
 } from 'lucide-vue-next'
-import { api, type FileView, type FolderView } from '../api/client'
-import { useUploadManager, type UploadTask, type UploadTaskStatus } from '../composables/useUploadManager'
+import { api, type BreadcrumbItem, type FileView, type FolderView, type SubfolderView } from '../api/client'
+import {
+  useUploadManager,
+  type EnqueueUploadEntry,
+  type UploadTask,
+  type UploadTaskStatus,
+} from '../composables/useUploadManager'
 import { formatBytes, formatDuration, formatFileType, formatSpeed, formatTime } from '../utils/format'
 
 const props = defineProps<{
   folders: FolderView[]
   selectedFolderId: number | null
+  selectedSubfolderId: number | null
 }>()
 
 const emit = defineEmits<{
-  (e: 'upload-files', files: FileList, folderId: number, folderName: string): void
+  (e: 'select-subfolder', subfolderId: number | null): void
+  (e: 'upload-entries', entries: EnqueueUploadEntry[], folderId: number, folderName: string, subfolderId: number | null): void
   (e: 'refresh-folders'): void
   (e: 'notify', msg: string, color?: string): void
 }>()
 
 const files = ref<FileView[]>([])
+const subfolders = ref<SubfolderView[]>([])
+const breadcrumbs = ref<BreadcrumbItem[]>([])
 const total = ref(0)
 const page = ref(1)
 const pageSize = ref(20)
@@ -860,6 +1155,7 @@ const sortOrder = ref<'desc' | 'asc'>('desc')
 const selectedIds = ref<string[]>([])
 const activeMenuId = ref<string | null>(null)
 const fileInputRef = ref<HTMLInputElement | null>(null)
+const folderInputRef = ref<HTMLInputElement | null>(null)
 const pendingTargetFolderId = ref<number | null>(null)
 const resumeInputRef = ref<HTMLInputElement | null>(null)
 const pendingResumeTask = ref<UploadTask | null>(null)
@@ -867,16 +1163,27 @@ const pendingResumeTask = ref<UploadTask | null>(null)
 const detailModalOpen = ref(false)
 const detailTarget = ref<FileView | null>(null)
 
+const createSubfolderModalOpen = ref(false)
+const creatingSubfolder = ref(false)
+const newSubfolderName = ref('')
+const newSubfolderInputRef = ref<HTMLInputElement | null>(null)
+
 const renameModalOpen = ref(false)
 const renaming = ref(false)
-const renameTarget = ref<FileView | null>(null)
+const renameKind = ref<'file' | 'subfolder'>('file')
+const renameTargetFile = ref<FileView | null>(null)
+const renameTargetSubfolder = ref<SubfolderView | null>(null)
 const renameInput = ref('')
 const renameInputRef = ref<HTMLInputElement | null>(null)
 
 const moveModalOpen = ref(false)
 const moving = ref(false)
-const moveTargets = ref<FileView[]>([])
+const moveTargetFiles = ref<FileView[]>([])
+const moveTargetSubfolders = ref<SubfolderView[]>([])
 const moveTargetFolderId = ref<number | null>(null)
+const moveTargetSubfolderId = ref<number | null>(null)
+const moveSubfolders = ref<SubfolderView[]>([])
+const moveBreadcrumbs = ref<BreadcrumbItem[]>([])
 
 const contextMenu = ref<{
   visible: boolean
@@ -899,6 +1206,17 @@ const {
 } = useUploadManager()
 
 type FormalRow = FileView & { row_kind: 'file' }
+type SubfolderRow = {
+  id: string
+  row_kind: 'subfolder'
+  folder_id: number
+  original_name: string
+  size_bytes: number
+  created_at: number
+  can_download: boolean
+  can_delete: boolean
+  subfolder: SubfolderView
+}
 type UploadRow = {
   id: string
   row_kind: 'upload'
@@ -912,11 +1230,27 @@ type UploadRow = {
   created_at: number
   task: UploadTask
 }
-type WorkspaceRow = FormalRow | UploadRow
+type WorkspaceRow = FormalRow | SubfolderRow | UploadRow
 
 const formalRows = computed<FormalRow[]>(() =>
   files.value.map((f) => ({ ...f, row_kind: 'file' as const })),
 )
+
+const visibleSubfolderRows = computed<SubfolderRow[]>(() => {
+  if (isCrossFolderSearch.value || hasSearchQuery.value) return []
+  const perm = currentFolder.value?.permissions
+  return subfolders.value.map((s) => ({
+    id: `sub-${s.id}`,
+    row_kind: 'subfolder' as const,
+    folder_id: s.root_folder_id,
+    original_name: s.name,
+    size_bytes: s.total_bytes,
+    created_at: s.updated_at,
+    can_download: perm?.can_download ?? true,
+    can_delete: perm?.can_delete ?? false,
+    subfolder: s,
+  }))
+})
 
 const visibleUploadRows = computed<UploadRow[]>(() => {
   const q = searchQuery.value.trim().toLowerCase()
@@ -946,7 +1280,11 @@ const visibleUploadRows = computed<UploadRow[]>(() => {
     })
 })
 
-const tableItems = computed<WorkspaceRow[]>(() => [...visibleUploadRows.value, ...formalRows.value])
+const tableItems = computed<WorkspaceRow[]>(() => [
+  ...visibleUploadRows.value,
+  ...visibleSubfolderRows.value,
+  ...formalRows.value,
+])
 
 const selectedIdSet = computed(() => new Set(selectedIds.value))
 
@@ -954,25 +1292,33 @@ const selectedFiles = computed<FileView[]>(() =>
   files.value.filter((f) => selectedIdSet.value.has(f.id)),
 )
 
+const selectedSubfolders = computed<SubfolderView[]>(() =>
+  subfolders.value.filter((s) => selectedIdSet.value.has(`sub-${s.id}`)),
+)
+
+const totalSelectedCount = computed(() => selectedFiles.value.length + selectedSubfolders.value.length)
+
 const tableSelection = computed<(string | WorkspaceRow)[]>({
   get: () => selectedIds.value,
   set: (keys: (string | WorkspaceRow)[]) => {
-    const formalIdSet = new Set(files.value.map((f) => f.id))
+    const selectableIdSet = new Set([
+      ...files.value.map((f) => f.id),
+      ...visibleSubfolderRows.value.map((s) => s.id),
+    ])
     const uploadIdSet = new Set(visibleUploadRows.value.map((u) => u.id))
     const normalizedKeys = keys
       .map((k) => (typeof k === 'string' ? k : k?.id))
       .filter((id): id is string => typeof id === 'string')
 
     const hasUploadKey = normalizedKeys.some((id) => uploadIdSet.has(id))
-    const allFormalCurrentlySelected =
-      files.value.length > 0 && files.value.every((f) => selectedIdSet.value.has(f.id))
+    const allSelectableSelected =
+      selectableIdSet.size > 0 && Array.from(selectableIdSet).every((id) => selectedIdSet.value.has(id))
 
-    // Header "Select All" includes hidden upload row IDs; toggle all formal rows off when already all selected.
-    if (hasUploadKey && allFormalCurrentlySelected) {
+    if (hasUploadKey && allSelectableSelected) {
       selectedIds.value = []
       return
     }
-    selectedIds.value = Array.from(new Set(normalizedKeys.filter((id) => formalIdSet.has(id))))
+    selectedIds.value = Array.from(new Set(normalizedKeys.filter((id) => selectableIdSet.has(id))))
   },
 })
 
@@ -994,7 +1340,7 @@ function onRowContextMenu(payload: { event: MouseEvent; item: Record<string, any
   if (!matched) return
 
   const menuWidth = 198
-  const menuHeight = matched.row_kind === 'file' ? 300 : 120
+  const menuHeight = matched.row_kind === 'file' ? 300 : matched.row_kind === 'subfolder' ? 220 : 120
   const x = Math.max(8, Math.min(payload.event.clientX, window.innerWidth - menuWidth - 12))
   const y = Math.max(8, Math.min(payload.event.clientY, window.innerHeight - menuHeight - 12))
   contextMenu.value = { visible: true, x, y, row: matched }
@@ -1086,15 +1432,42 @@ function canRenameFile(f: FileView): boolean {
 }
 
 function canMoveFile(f: FileView): boolean {
-  return f.can_delete && uploadableFolders.value.some((uf) => uf.id !== f.folder_id)
+  return f.can_delete && uploadableFolders.value.length > 0
 }
 
-function isSameFolderForAllTargets(folderId: number): boolean {
-  return moveTargets.value.length > 0 && moveTargets.value.every((f) => f.folder_id === folderId)
+function openCreateSubfolderModal() {
+  newSubfolderName.value = ''
+  createSubfolderModalOpen.value = true
+  void nextTick(() => newSubfolderInputRef.value?.focus())
+}
+
+async function executeCreateSubfolder() {
+  if (creatingSubfolder.value || props.selectedFolderId == null) return
+  const name = newSubfolderName.value.trim()
+  if (!name) {
+    emit('notify', '文件夹名称不能为空', 'warning')
+    return
+  }
+  creatingSubfolder.value = true
+  try {
+    await api.createSubfolder({
+      folder_id: props.selectedFolderId,
+      parent_id: props.selectedSubfolderId,
+      name,
+    })
+    createSubfolderModalOpen.value = false
+    await loadFiles(page.value, true)
+  } catch (err: any) {
+    emit('notify', err?.message || '创建文件夹失败', 'danger')
+  } finally {
+    creatingSubfolder.value = false
+  }
 }
 
 function openRenameModal(f: FileView) {
-  renameTarget.value = f
+  renameKind.value = 'file'
+  renameTargetFile.value = f
+  renameTargetSubfolder.value = null
   renameInput.value = f.original_name
   renameModalOpen.value = true
   void nextTick(() => {
@@ -1106,53 +1479,144 @@ function openRenameModal(f: FileView) {
   })
 }
 
+function openRenameSubfolderModal(sub: SubfolderView) {
+  renameKind.value = 'subfolder'
+  renameTargetFile.value = null
+  renameTargetSubfolder.value = sub
+  renameInput.value = sub.name
+  renameModalOpen.value = true
+  void nextTick(() => {
+    const el = renameInputRef.value
+    if (!el) return
+    el.focus()
+    el.select()
+  })
+}
+
 async function executeRename() {
-  if (!renameTarget.value || renaming.value) return
+  if (renaming.value) return
   const trimmed = renameInput.value.trim()
   if (!trimmed) {
-    emit('notify', '文件名不能为空', 'warning')
+    emit('notify', '名称不能为空', 'warning')
     return
   }
   if (/[/\\]/.test(trimmed)) {
-    emit('notify', '文件名不能包含路径分隔符 / 或 \\', 'warning')
+    emit('notify', '名称不能包含路径分隔符 / 或 \\', 'warning')
     return
   }
-  if (trimmed === renameTarget.value.original_name) {
-    renameModalOpen.value = false
-    return
-  }
-  renaming.value = true
-  try {
-    await api.updateFile(renameTarget.value.id, { original_name: trimmed })
-    renameModalOpen.value = false
-    await loadFiles(page.value, true)
-  } catch (err: any) {
-    emit('notify', err?.message || '重命名失败', 'danger')
-  } finally {
-    renaming.value = false
+  if (renameKind.value === 'file') {
+    if (!renameTargetFile.value) return
+    if (trimmed === renameTargetFile.value.original_name) {
+      renameModalOpen.value = false
+      return
+    }
+    renaming.value = true
+    try {
+      await api.updateFile(renameTargetFile.value.id, { original_name: trimmed })
+      renameModalOpen.value = false
+      await loadFiles(page.value, true)
+    } catch (err: any) {
+      emit('notify', err?.message || '重命名失败', 'danger')
+    } finally {
+      renaming.value = false
+    }
+  } else {
+    if (!renameTargetSubfolder.value) return
+    if (trimmed === renameTargetSubfolder.value.name) {
+      renameModalOpen.value = false
+      return
+    }
+    renaming.value = true
+    try {
+      await api.updateSubfolder(renameTargetSubfolder.value.id, { name: trimmed })
+      renameModalOpen.value = false
+      await loadFiles(page.value, true)
+    } catch (err: any) {
+      emit('notify', err?.message || '重命名失败', 'danger')
+    } finally {
+      renaming.value = false
+    }
   }
 }
 
-function openMoveModal(targets: FileView[]) {
-  if (targets.length === 0) return
-  moveTargets.value = targets
-  const firstDest = uploadableFolders.value.find((uf) => !targets.every((f) => f.folder_id === uf.id))
-  moveTargetFolderId.value = firstDest?.id ?? null
+const moveTotalCount = computed(() => moveTargetFiles.value.length + moveTargetSubfolders.value.length)
+
+const moveSummaryLabel = computed(() => {
+  if (moveTotalCount.value === 1) {
+    const name = moveTargetFiles.value[0]?.original_name || moveTargetSubfolders.value[0]?.name || ''
+    return `将「${name}」移动到：`
+  }
+  return `选择目标位置（共 ${moveTotalCount.value} 项，仅展示拥有上传权限的目录）：`
+})
+
+const isSameLocationForAllTargets = computed(() => {
+  if (moveTargetFolderId.value == null) return true
+  const destRoot = moveTargetFolderId.value
+  const destSub = moveTargetSubfolderId.value ?? null
+  const filesSame = moveTargetFiles.value.every(
+    (f) => f.folder_id === destRoot && (f.subfolder_id ?? null) === destSub,
+  )
+  const subsSame = moveTargetSubfolders.value.every(
+    (s) => s.root_folder_id === destRoot && (s.parent_id ?? null) === destSub,
+  )
+  return filesSame && subsSame
+})
+
+function isMoveSubfolderDisabled(subId: number): boolean {
+  return moveTargetSubfolders.value.some((s) => s.id === subId)
+}
+
+async function enterMoveRootFolder(folderId: number) {
+  await loadMoveSubfolders(folderId, null)
+}
+
+async function loadMoveSubfolders(folderId: number, parentId: number | null) {
+  moveTargetFolderId.value = folderId
+  moveTargetSubfolderId.value = parentId
+  try {
+    const res = await api.listSubfolders(folderId, parentId)
+    moveSubfolders.value = res.subfolders
+    moveBreadcrumbs.value = res.breadcrumbs
+  } catch (err: any) {
+    emit('notify', err?.message || '加载目标子目录失败', 'danger')
+  }
+}
+
+function openMoveModal(targetFiles: FileView[], targetSubs: SubfolderView[]) {
+  if (targetFiles.length === 0 && targetSubs.length === 0) return
+  moveTargetFiles.value = targetFiles
+  moveTargetSubfolders.value = targetSubs
+  moveTargetFolderId.value = null
+  moveTargetSubfolderId.value = null
+  moveSubfolders.value = []
+  moveBreadcrumbs.value = []
   moveModalOpen.value = true
 }
 
 async function executeMove() {
-  if (moveTargets.value.length === 0 || moveTargetFolderId.value == null || moving.value) return
+  if (moveTotalCount.value === 0 || moveTargetFolderId.value == null || moving.value) return
   const targetId = moveTargetFolderId.value
+  const targetSub = moveTargetSubfolderId.value
   moving.value = true
   try {
-    if (moveTargets.value.length === 1) {
-      await api.updateFile(moveTargets.value[0].id, { folder_id: targetId })
+    if (moveTargetFiles.value.length === 1 && moveTargetSubfolders.value.length === 0) {
+      await api.updateFile(moveTargetFiles.value[0].id, {
+        folder_id: targetId,
+        subfolder_id: targetSub ?? 0,
+      })
+    } else if (moveTargetSubfolders.value.length === 1 && moveTargetFiles.value.length === 0) {
+      await api.updateSubfolder(moveTargetSubfolders.value[0].id, {
+        target_folder_id: targetId,
+        target_parent_id: targetSub ?? 0,
+        move_to_root: targetSub == null,
+      })
     } else {
-      await api.batchMoveFiles(
-        moveTargets.value.map((f) => f.id),
-        targetId,
-      )
+      await api.batchMoveFiles({
+        file_ids: moveTargetFiles.value.map((f) => f.id),
+        subfolder_ids: moveTargetSubfolders.value.map((s) => s.id),
+        target_folder_id: targetId,
+        target_subfolder_id: targetSub ?? 0,
+      })
     }
     moveModalOpen.value = false
     emit('refresh-folders')
@@ -1189,7 +1653,8 @@ const dragActive = computed(() => props.selectedFolderId !== null && dragCounter
 
 const deleteModalOpen = ref(false)
 const deleting = ref(false)
-const deleteIds = ref<string[]>([])
+const deleteFileIds = ref<string[]>([])
+const deleteSubfolderIds = ref<number[]>([])
 const deleteTargetLabel = ref('')
 
 const timePresetOptions = [
@@ -1226,17 +1691,32 @@ const uploadTargetFolder = computed(() =>
   props.selectedFolderId !== null && currentFolder.value?.permissions.can_upload ? currentFolder.value : null,
 )
 
+const uploadLocationLabel = computed(() => {
+  if (breadcrumbs.value.length > 0) {
+    return breadcrumbs.value.map((b) => b.name).join(' / ')
+  }
+  return uploadTargetFolder.value?.name || ''
+})
+
 const canUploadTarget = computed(() => uploadTargetFolder.value !== null)
 
-const canBatchDelete = computed(() =>
-  selectedFiles.value.length > 0 && selectedFiles.value.every((f) => f.can_delete),
-)
+const canBatchDelete = computed(() => {
+  if (totalSelectedCount.value === 0) return false
+  const filesOk = selectedFiles.value.every((f) => f.can_delete)
+  const subsOk = selectedSubfolders.value.length === 0 || (currentFolder.value?.permissions.can_delete ?? false)
+  return filesOk && subsOk
+})
 
-const canBatchMove = computed(
-  () =>
-    canBatchDelete.value &&
-    uploadableFolders.value.some((uf) => !selectedFiles.value.every((f) => f.folder_id === uf.id)),
-)
+const canBatchMove = computed(() => canBatchDelete.value && uploadableFolders.value.length > 0)
+
+function goParentBreadcrumb() {
+  if (breadcrumbs.value.length < 2) {
+    emit('select-subfolder', null)
+    return
+  }
+  const parent = breadcrumbs.value[breadcrumbs.value.length - 2]
+  emit('select-subfolder', parent?.id ?? null)
+}
 
 const totalPages = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)))
 
@@ -1268,22 +1748,38 @@ async function loadFiles(targetPage = page.value, silent = false) {
   page.value = targetPage
   try {
     const bounds = computeTimeBounds()
-    const res = await api.listFiles({
-      folder_id: isCrossFolderSearch.value ? null : props.selectedFolderId,
-      q: searchQuery.value,
-      start_time: bounds.start_time,
-      end_time: bounds.end_time,
-      sort_by: sortBy.value,
-      order: sortOrder.value,
-      page: page.value,
-      page_size: pageSize.value,
-    })
+    const folderId = isCrossFolderSearch.value ? null : props.selectedFolderId
+    const shouldLoadSubs = folderId != null && !isCrossFolderSearch.value && !hasSearchQuery.value
+
+    const [res, subRes] = await Promise.all([
+      api.listFiles({
+        folder_id: folderId,
+        subfolder_id: shouldLoadSubs ? props.selectedSubfolderId : null,
+        q: searchQuery.value,
+        start_time: bounds.start_time,
+        end_time: bounds.end_time,
+        sort_by: sortBy.value,
+        order: sortOrder.value,
+        page: page.value,
+        page_size: pageSize.value,
+      }),
+      shouldLoadSubs
+        ? api.listSubfolders(folderId, props.selectedSubfolderId)
+        : Promise.resolve(null),
+    ])
     if (res.items.length === 0 && targetPage > 1) {
       await loadFiles(targetPage - 1, silent)
       return
     }
     files.value = res.items
     total.value = res.total
+    if (subRes) {
+      subfolders.value = subRes.subfolders
+      breadcrumbs.value = subRes.breadcrumbs
+    } else {
+      subfolders.value = []
+      breadcrumbs.value = []
+    }
     selectedIds.value = []
   } catch (err: any) {
     emit('notify', err?.message || '加载文件列表失败', 'danger')
@@ -1309,14 +1805,19 @@ watch(searchScope, () => {
   }
 })
 
-watch(() => props.selectedFolderId, () => {
-  const scopeWillTriggerLoad = searchScope.value === 'all' && hasSearchQuery.value
-  searchScope.value = 'folder'
-  dragCounter.value = 0
-  if (!scopeWillTriggerLoad && timePreset.value !== 'custom') {
-    void loadFiles(1)
-  }
-})
+watch(
+  () => [props.selectedFolderId, props.selectedSubfolderId] as const,
+  ([newFolder], [oldFolder]) => {
+    const scopeWillTriggerLoad = newFolder !== oldFolder && searchScope.value === 'all' && hasSearchQuery.value
+    if (newFolder !== oldFolder) {
+      searchScope.value = 'folder'
+      dragCounter.value = 0
+    }
+    if (!scopeWillTriggerLoad && timePreset.value !== 'custom') {
+      void loadFiles(1)
+    }
+  },
+)
 
 watch([timePreset, sortBy, sortOrder, pageSize], () => {
   if (timePreset.value !== 'custom') {
@@ -1335,15 +1836,87 @@ function triggerFilePicker(folderId: number) {
   fileInputRef.value?.click()
 }
 
+function triggerFolderPicker(folderId: number) {
+  pendingTargetFolderId.value = folderId
+  folderInputRef.value?.click()
+}
+
 function onFilesSelected(ev: Event) {
   const input = ev.target as HTMLInputElement
   const fl = input.files
   const fid = pendingTargetFolderId.value
   if (fl && fl.length > 0 && fid != null) {
     const folder = props.folders.find((f) => f.id === fid)
-    emit('upload-files', fl, fid, folder?.name || '')
+    const entries: EnqueueUploadEntry[] = Array.from(fl).map((file) => ({ file }))
+    emit('upload-entries', entries, fid, folder?.name || '', props.selectedSubfolderId)
   }
   input.value = ''
+}
+
+function onFolderSelected(ev: Event) {
+  const input = ev.target as HTMLInputElement
+  const fl = input.files
+  const fid = pendingTargetFolderId.value
+  if (fl && fl.length > 0 && fid != null) {
+    const folder = props.folders.find((f) => f.id === fid)
+    const entries: EnqueueUploadEntry[] = Array.from(fl).map((file) => {
+      const rel = (file as File & { webkitRelativePath?: string }).webkitRelativePath || ''
+      const slash = rel.lastIndexOf('/')
+      const relativePath = slash > 0 ? rel.slice(0, slash) : ''
+      return { file, relativePath }
+    })
+    emit('upload-entries', entries, fid, folder?.name || '', props.selectedSubfolderId)
+  }
+  input.value = ''
+}
+
+function readAllDirectoryEntries(reader: FileSystemDirectoryReader): Promise<FileSystemEntry[]> {
+  return new Promise((resolve, reject) => {
+    const all: FileSystemEntry[] = []
+    const next = () => {
+      reader.readEntries(
+        (batch) => {
+          if (batch.length === 0) {
+            resolve(all)
+            return
+          }
+          all.push(...batch)
+          next()
+        },
+        (err) => reject(err),
+      )
+    }
+    next()
+  })
+}
+
+function fileFromFileEntry(entry: FileSystemFileEntry): Promise<File> {
+  return new Promise((resolve, reject) => entry.file(resolve, reject))
+}
+
+async function walkEntryTree(
+  entry: FileSystemEntry,
+  parentPath: string,
+  entries: EnqueueUploadEntry[],
+  emptyDirs: string[],
+) {
+  if (entry.isFile) {
+    const file = await fileFromFileEntry(entry as FileSystemFileEntry)
+    entries.push({ file, relativePath: parentPath })
+    return
+  }
+  if (entry.isDirectory) {
+    const dirEntry = entry as FileSystemDirectoryEntry
+    const nextPath = parentPath ? `${parentPath}/${dirEntry.name}` : dirEntry.name
+    const children = await readAllDirectoryEntries(dirEntry.createReader())
+    if (children.length === 0) {
+      emptyDirs.push(nextPath)
+      return
+    }
+    for (const ch of children) {
+      await walkEntryTree(ch, nextPath, entries, emptyDirs)
+    }
+  }
 }
 
 function onDragEnter(ev: DragEvent) {
@@ -1363,43 +1936,103 @@ function onDragLeave() {
   }
   dragCounter.value = Math.max(0, dragCounter.value - 1)
 }
-function onDrop(ev: DragEvent) {
+async function onDrop(ev: DragEvent) {
   dragCounter.value = 0
   if (props.selectedFolderId === null) return
-  const fl = ev.dataTransfer?.files
-  if (!fl || fl.length === 0) return
   const target = uploadTargetFolder.value
   if (!target) {
     emit('notify', '请先进入拥有上传权限的目录再拖入文件', 'warning')
     return
   }
-  emit('upload-files', fl, target.id, target.name)
+
+  const dt = ev.dataTransfer
+  if (!dt) return
+
+  // Capture FileSystemEntry handles synchronously before any await.
+  const rootEntries: FileSystemEntry[] = []
+  if (dt.items && dt.items.length > 0) {
+    for (const item of Array.from(dt.items)) {
+      const entry = (item as DataTransferItem & { webkitGetAsEntry?: () => FileSystemEntry | null }).webkitGetAsEntry?.()
+      if (entry) {
+        rootEntries.push(entry)
+      }
+    }
+  }
+
+  if (rootEntries.length > 0) {
+    const uploadEntries: EnqueueUploadEntry[] = []
+    const emptyDirs: string[] = []
+    try {
+      for (const re of rootEntries) {
+        await walkEntryTree(re, '', uploadEntries, emptyDirs)
+      }
+      for (const dirPath of emptyDirs) {
+        await api.ensureSubfolderPath({
+          folder_id: target.id,
+          parent_id: props.selectedSubfolderId,
+          relative_path: dirPath,
+        })
+      }
+      if (emptyDirs.length > 0 && uploadEntries.length === 0) {
+        await loadFiles(page.value, true)
+      }
+      if (uploadEntries.length > 0) {
+        emit('upload-entries', uploadEntries, target.id, target.name, props.selectedSubfolderId)
+      }
+      return
+    } catch {
+      // Fallback to flat files below
+    }
+  }
+
+  const fl = dt.files
+  if (!fl || fl.length === 0) return
+  const fallbackEntries: EnqueueUploadEntry[] = Array.from(fl).map((file) => ({ file }))
+  emit('upload-entries', fallbackEntries, target.id, target.name, props.selectedSubfolderId)
 }
 
 function batchDownload() {
-  if (selectedFiles.value.length === 0) return
-  api.triggerBatchDownload(selectedFiles.value.map((f) => f.id))
+  if (totalSelectedCount.value === 0) return
+  api.triggerBatchDownload(
+    selectedFiles.value.map((f) => f.id),
+    selectedSubfolders.value.map((s) => s.id),
+  )
 }
 
 function confirmSingleDelete(f: FileView) {
-  deleteIds.value = [f.id]
-  deleteTargetLabel.value = `即将删除「${f.original_name}」。`
+  deleteFileIds.value = [f.id]
+  deleteSubfolderIds.value = []
+  deleteTargetLabel.value = `即将删除文件「${f.original_name}」。`
+  deleteModalOpen.value = true
+}
+
+function confirmDeleteSubfolder(sub: SubfolderView) {
+  deleteFileIds.value = []
+  deleteSubfolderIds.value = [sub.id]
+  deleteTargetLabel.value =
+    sub.file_count > 0 || sub.subfolder_count > 0
+      ? `文件夹「${sub.name}」包含 ${sub.file_count} 个文件，确认递归删除该文件夹及其内部全部内容吗？`
+      : `即将删除空文件夹「${sub.name}」。`
   deleteModalOpen.value = true
 }
 
 function confirmBatchDelete() {
-  deleteIds.value = selectedFiles.value.map((f) => f.id)
-  deleteTargetLabel.value = `即将批量删除已选的 ${deleteIds.value.length} 个文件。`
+  deleteFileIds.value = selectedFiles.value.map((f) => f.id)
+  deleteSubfolderIds.value = selectedSubfolders.value.map((s) => s.id)
+  deleteTargetLabel.value = `即将批量删除已选的 ${deleteFileIds.value.length + deleteSubfolderIds.value.length} 项内容（含子文件夹内所有文件）。`
   deleteModalOpen.value = true
 }
 
 async function executeDelete() {
   deleting.value = true
   try {
-    if (deleteIds.value.length === 1) {
-      await api.deleteFile(deleteIds.value[0])
-    } else {
-      await api.batchDeleteFiles(deleteIds.value)
+    if (deleteFileIds.value.length === 1) {
+      await api.deleteFile(deleteFileIds.value[0])
+    } else if (deleteFileIds.value.length > 1) {
+      await api.batchDeleteFiles(deleteFileIds.value)
+    }
+    for (const sid of deleteSubfolderIds.value) {
+      await api.deleteSubfolder(sid)
     }
     deleteModalOpen.value = false
     emit('refresh-folders')
@@ -1796,6 +2429,59 @@ defineExpose({ loadFiles })
 .trans-move-folder-item--disabled {
   opacity: 0.48;
   cursor: not-allowed;
+}
+
+.trans-breadcrumbs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--trans-border);
+  flex-wrap: wrap;
+}
+
+.trans-move-crumb-bar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--trans-bg-canvas);
+  border: 1px solid var(--trans-border);
+  flex-wrap: wrap;
+}
+
+.trans-crumb-back,
+.trans-crumb-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--trans-text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.trans-crumb-back:hover,
+.trans-crumb-btn:hover {
+  background: var(--trans-sidebar-hover);
+  color: var(--trans-primary);
+}
+
+.trans-crumb-btn--active {
+  color: var(--trans-text-primary);
+  font-weight: 700;
+}
+
+.trans-crumb-divider {
+  color: var(--trans-border);
+  font-size: 12px;
 }
 </style>
 

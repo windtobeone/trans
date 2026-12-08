@@ -1,6 +1,6 @@
 # Trans 局域网安全文件传输系统 — 项目开发架构文档与 API 契约
 
-> 版本：v1.0.0  
+> 版本：v1.1.0  
 > 状态：已定稿（文档先行，前后端及容器配置须与本文档保持 100% 同步）
 
 ---
@@ -10,13 +10,14 @@
 Trans 是一个面向局域网的**多权限安全文件传输 Web 服务**，支持：
 1. **便捷传输**：支持浏览器全区拖拽上传与文件选择上传，已上传文件随时提供高速下载及批量打包下载。
 2. **传输与存储安全**：默认通过自签名 HTTPS（TLS）提供传输加密并解锁浏览器硬件加速 WebCrypto；后端实施会话认证、登录防爆破、UUID 物理隔离防路径穿越、`Content-Disposition: attachment` + `nosniff` 防 XSS、磁盘安全水位线熔断保护。
-3. **RBAC + 目录级 ACL 权限模型**：
-   - **未登录普通访客**：免登录访问，仅可见 `public` 公开目录，仅可浏览、筛选与下载。
-   - **已登录普通用户**：除 `public` 目录外，仅可见并按超级管理员授予的目录权限位（`can_download` / `can_upload` / `can_delete`）操作对应授权目录。
-   - **超级管理员（`super_admin`）**：拥有全部目录的完全控制权、用户与权限矩阵管理、目录创建/属性切换、系统存储治理及未完成分片清理。
-4. **20 GB 单文件上限与断电续传**：
+3. **RBAC + 目录级 ACL 权限模型与空间内多级子目录**：
+   - **未登录普通访客**：免登录访问，仅可见 `public` 公开目录及其下多级子目录，仅可浏览、筛选与下载。
+   - **已登录普通用户**：除 `public` 目录外，仅可见并按超级管理员授予的顶级目录空间权限位（`can_download` / `can_upload` / `can_delete`）操作对应授权空间及其下全部多级子目录（子目录自动继承所属顶级目录空间权限）。
+   - **超级管理员（`super_admin`）**：拥有全部目录空间及子目录的完全控制权、用户与权限矩阵管理、目录创建/属性切换、系统存储治理、未完成分片清理以及「安全与审计」配置（自定义密码复杂度策略、防爆破统计与解锁、操作审计日志）。
+4. **20 GB 单文件上限、文件夹树上传与断电续传**：
    - 基于同一持久化挂载卷内的 **`WriteAt` 偏移直写 + `fsync` + SQLite WAL（`synchronous=FULL`）分片状态表 + 原子 `rename`**。
    - 消除传统分片合并带来的 2 倍磁盘空间膨胀与合并阶段断电损坏风险；断电或容器重启后，已落盘分片全部保留，客户端重连/重新选择原文件即可秒级跳过已传分片继续传输；下载全面支持 HTTP `Range`（`206 Partial Content`）。
+   - 支持本地文件夹选择（`webkitdirectory`）与拖拽文件夹树（`webkitGetAsEntry` 递归解析），上传时按 `relative_path` 自动幂等建树；同名文件冲突默认自动重命名（`name(1).ext`）；支持文件与文件夹混合流式 ZIP 打包下载并完整保留目录层级。
 5. **海量文件精准筛选**：基于 SQLite B-Tree 索引支持目录过滤、文件名模糊检索、起止时间范围（及快捷时间段）筛选、多字段排序与分页加载。
 6. **Vuestic UI + 暖米纸护眼界面**：基于 Vue 3 + `vuestic-ui` 落地现代极简工作台布局，采用暖米纸低眩光护眼配色（兼顾深色模式切换）。
 
@@ -44,9 +45,11 @@ Trans 是一个面向局域网的**多权限安全文件传输 Web 服务**，�
 │       ├── handler/
 │       │   ├── auth.go
 │       │   ├── folders.go
+│       │   ├── subfolders.go
 │       │   ├── users.go
 │       │   ├── files.go
 │       │   ├── uploads.go
+│       │   ├── security.go
 │       │   └── system.go
 │       └── server/router.go
 ├── frontend/
@@ -62,7 +65,9 @@ Trans 是一个面向局域网的**多权限安全文件传输 Web 服务**，�
 │       ├── api/client.ts
 │       ├── workers/hash.worker.ts
 │       ├── composables/useUploadManager.ts
-│       ├── utils/format.ts
+│       ├── utils/
+│       │   ├── format.ts
+│       │   └── passwordPolicy.ts
 │       └── components/
 │           ├── TopNavbar.vue
 │           ├── SidebarNav.vue
@@ -125,17 +130,26 @@ PRAGMA busy_timeout = 5000;
 核心表结构：
 1. `users`: `id`, `username` (UNIQUE), `password_hash`, `role` (`super_admin` | `user`), `is_active`, `created_at`, `updated_at`
 2. `sessions`: `id` (TEXT PK), `user_id` (FK), `expires_at`, `created_at`, `ip_addr`, `user_agent`
-3. `folders`: `id`, `name` (UNIQUE), `description`, `visibility` (`public` | `private`), `created_by`, `created_at`, `updated_at`
-4. `folder_permissions`: `(user_id, folder_id)` PK, `can_download`, `can_upload`, `can_delete`
-5. `files`: `id` (UUID PK), `folder_id` (FK), `original_name`, `storage_key` (UNIQUE), `size_bytes`, `mime_type`, `sha256`, `integrity_status` (`verified_chunks` | `verified_full`), `uploaded_by`, `uploaded_by_name`, `created_at`
-6. `upload_sessions`: `id` (UUID PK), `folder_id` (FK), `user_id` (FK), `original_name`, `size_bytes`, `chunk_size`, `total_chunks`, `file_fingerprint`, `temp_path`, `status` (`uploading` | `completing` | `completed` | `expired`), `created_at`, `updated_at`, `expires_at`
-7. `upload_chunks`: `(upload_id, chunk_index)` PK, `size_bytes`, `sha256`, `created_at`
+3. `folders`: `id`, `name` (UNIQUE), `description`, `visibility` (`public` | `private`), `created_by`, `created_at`, `updated_at`（顶级目录空间，对应权限矩阵授权单元）
+4. `subfolders`: `id`, `root_folder_id` (FK `folders`), `parent_id` (FK `subfolders`, 可空), `name`, `created_by`, `created_at`, `updated_at`（空间内多级子目录，继承 `root_folder_id` 权限，同一父目录下名称不区分大小写唯一）
+5. `folder_permissions`: `(user_id, folder_id)` PK, `can_download`, `can_upload`, `can_delete`
+6. `files`: `id` (UUID PK), `folder_id` (FK `folders`), `subfolder_id` (FK `subfolders`, 可空), `original_name`, `storage_key` (UNIQUE), `size_bytes`, `mime_type`, `sha256`, `integrity_status` (`verified_chunks` | `verified_full`), `uploaded_by`, `uploaded_by_name`, `created_at`
+7. `upload_sessions`: `id` (UUID PK), `folder_id` (FK `folders`), `subfolder_id` (FK `subfolders`, 可空), `user_id` (FK), `original_name`, `size_bytes`, `chunk_size`, `total_chunks`, `file_fingerprint`, `temp_path`, `status` (`uploading` | `completing` | `completed` | `expired`), `created_at`, `updated_at`, `expires_at`
+8. `upload_chunks`: `(upload_id, chunk_index)` PK, `size_bytes`, `sha256`, `created_at`
+9. `system_settings`: `key` (TEXT PK), `value` (JSON), `updated_at`（存储 `password_policy`、`brute_force_policy`）
+10. `login_attempts`: `(kind, target_key)` PK (`kind` = `'ip'` | `'account'`), `fail_count`, `lock_level`, `first_fail_at`, `last_fail_at`, `locked_until`, `last_ip`（持久化双维度防爆破计数与递增冷却状态）
+11. `audit_logs`: `id`, `actor_id`, `actor_name`, `action`, `target_type`, `target_id`, `target_name`, `detail`, `ip_addr`, `status` (`success` | `failed` | `blocked`), `created_at`
 
 核心索引：
+- `idx_subfolders_root_top ON subfolders(root_folder_id, name COLLATE NOCASE) WHERE parent_id IS NULL`
+- `idx_subfolders_parent_name ON subfolders(parent_id, name COLLATE NOCASE) WHERE parent_id IS NOT NULL`
+- `idx_subfolders_parent ON subfolders(root_folder_id, parent_id)`
 - `idx_files_folder_created ON files(folder_id, created_at DESC)`
+- `idx_files_subfolder ON files(folder_id, subfolder_id, created_at DESC)`
 - `idx_files_created ON files(created_at DESC)`
 - `idx_files_name ON files(original_name COLLATE NOCASE)`
-- `idx_upload_resume ON upload_sessions(user_id, folder_id, file_fingerprint, status)`
+- `idx_upload_resume ON upload_sessions(user_id, folder_id, subfolder_id, file_fingerprint, status)`
+- `idx_audit_created ON audit_logs(created_at DESC)`
 
 默认初始化数据（仅当表为空时创建）：
 - 超级管理员：用户名 `TRANS_ADMIN_USER`（默认 `admin`），密码 `TRANS_ADMIN_PASSWORD`（默认读取环境变量；若未配置则生成随机密码并打印到启动日志）
@@ -153,50 +167,60 @@ PRAGMA busy_timeout = 5000;
 ### 5.2 认证与当前用户（`/api/auth`）
 | 方法与路径 | 权限 | 说明 |
 | :--- | :--- | :--- |
-| `POST /api/auth/login` | 公开（含 IP 限流） | 请求 `{username, password}`；成功写 Cookie 并返回用户信息 |
+| `POST /api/auth/login` | 公开（双维度防爆破） | 请求 `{username, password}`；不限制登录来源网段；仅当直连来源为受信任本地/内网反代时采信 `X-Forwarded-For`；实施 IP + 账号双维度持久化防爆破及递增冷却；成功清除失败计数写 Cookie |
 | `POST /api/auth/logout` | 公开/已登录 | 销毁服务端会话并清除 Cookie |
 | `GET /api/auth/me` | 公开 | 返回当前认证态：`{authenticated, user?}` |
-| `PUT /api/auth/password` | 已登录 | 请求 `{old_password, new_password}`，修改当前账号密码 |
+| `PUT /api/auth/password` | 已登录 | 请求 `{old_password, new_password}`，按当前动态 `password_policy` 校验复杂度后修改当前账号密码 |
 
-### 5.3 目录接口（`/api/folders`）
+### 5.3 目录空间与子目录接口（`/api/folders` & `/api/subfolders`）
 | 方法与路径 | 权限 | 说明 |
 | :--- | :--- | :--- |
-| `GET /api/folders` | 公开（按身份过滤） | 返回当前用户可见的目录列表，含当前用户对每个目录的有效权限 `{can_download, can_upload, can_delete}` 与文件计数/占用大小 |
-| `POST /api/folders` | `super_admin` | 创建目录 `{name, description, visibility}` |
-| `PATCH /api/folders/{id}` | `super_admin` | 修改目录名、描述或切换 `public`/`private` |
-| `DELETE /api/folders/{id}` | `super_admin` | 删除空目录（或带 `?force=true` 级联删除目录及其所有文件与物理文件） |
+| `GET /api/folders` | 公开（按身份过滤） | 返回当前用户可见的顶级目录空间列表，含当前用户对每个空间的有效权限 `{can_download, can_upload, can_delete}` 与全树文件计数/占用大小 |
+| `POST /api/folders` | `super_admin` | 创建顶级目录空间 `{name, description, visibility}` |
+| `PATCH /api/folders/{id}` | `super_admin` | 修改顶级目录名、描述或切换 `public`/`private` |
+| `DELETE /api/folders/{id}` | `super_admin` | 删除空目录（或带 `?force=true` 级联删除空间及其所有子目录、文件与物理文件） |
+| `GET /api/subfolders` | 对应空间可见 | 查询参数 `folder_id`（必填）与 `parent_id`（可选）；返回 `{subfolders, breadcrumbs}` |
+| `POST /api/subfolders` | 对应空间 `can_upload` | 创建子目录 `{folder_id, parent_id?, name}` |
+| `POST /api/subfolders/ensure` | 对应空间 `can_upload` | 幂等按相对路径创建子目录 `{folder_id, parent_id?, relative_path}`（用于拖拽空文件夹建树） |
+| `PATCH /api/subfolders/{id}` | 源空间 `can_delete`（跨空间移动还需目标空间 `can_upload`） | 重命名或移动子目录 `{name?, target_folder_id?, target_parent_id?}`（禁止移入自身或后代子目录） |
+| `DELETE /api/subfolders/{id}` | 对应空间 `can_delete` | 递归删除子目录及其内部全部后代子目录、文件记录与物理文件 |
 
 ### 5.4 文件查询、下载、整理与删除（`/api/files`）
 | 方法与路径 | 权限 | 说明 |
 | :--- | :--- | :--- |
-| `GET /api/files` | 公开（SQL 层严格权限过滤） | 查询参数：`folder_id`（可选，不传则查全部可见目录）、`q`（文件名模糊匹配）、`start_time` / `end_time`（Unix 秒）、`sort_by`（`created_at` \| `size_bytes` \| `original_name`）、`order`（`desc` \| `asc`）、`page`（默认 1）、`page_size`（默认 20，最大 100） |
+| `GET /api/files` | 公开（SQL 层严格权限过滤） | 查询参数：`folder_id`（可选，不传则查全部可见空间）、`subfolder_id`（可选，传 `0` 或不传且无 `q` 时查该空间根目录；传正整数时查对应子目录；存在 `q` 搜索时递归检索含子目录并在结果返回 `subfolder_path`）、`q`、`start_time` / `end_time`、`sort_by`、`order`、`page`、`page_size` |
 | `GET /api/files/{id}/download` | 对应目录 `can_download` | 支持 HTTP `Range` / `206 Partial Content`；响应头固定 `Content-Disposition: attachment` 与 `X-Content-Type-Options: nosniff` |
-| `POST /api/files/batch-download` | 对应所有文件 `can_download` | 请求 `{file_ids: string[]}`（或表单提交以支持浏览器原生保存），流式打包未压缩 ZIP 输出 |
-| `PATCH /api/files/{id}` | 源目录 `can_delete`（移动还需目标目录 `can_upload`） | 重命名或移动单个文件 `{original_name?, folder_id?}`；仅更新数据库元数据与 MIME 类型，物理 UUID 文件零拷贝；返回更新后的文件详情 |
-| `POST /api/files/batch-move` | 所有源文件 `can_delete` + 目标目录 `can_upload` | 请求 `{file_ids: string[], target_folder_id: number}`，事务校验权限后批量跨目录移动 |
-| `DELETE /api/files/{id}` | 对应目录 `can_delete`（或 `super_admin`） | 删除数据库记录并移除物理文件 |
+| `POST /api/files/batch-download` | 对应所有文件/目录 `can_download` | 请求 `{file_ids?: string[], subfolder_ids?: number[]}`（或表单提交 `file_ids`、`subfolder_ids`），流式打包未压缩 ZIP 输出；选中子目录时递归遍历并保留完整相对目录路径 |
+| `PATCH /api/files/{id}` | 源空间 `can_delete`（移动还需目标空间 `can_upload`） | 重命名或移动单个文件 `{original_name?, folder_id?, subfolder_id?}`；仅更新数据库元数据与 MIME 类型，物理 UUID 文件零拷贝 |
+| `POST /api/files/batch-move` | 所有源文件 `can_delete` + 目标空间 `can_upload` | 请求 `{file_ids?: string[], subfolder_ids?: number[], target_folder_id: number, target_subfolder_id?: number}`，事务校验后批量移动 |
+| `DELETE /api/files/{id}` | 对应空间 `can_delete`（或 `super_admin`） | 删除数据库记录并移除物理文件 |
 | `POST /api/files/batch-delete` | 对应所有文件 `can_delete`（或 `super_admin`） | 请求 `{file_ids: string[]}`，事务校验权限后批量删除 |
 
-### 5.5 断点续传接口（`/api/uploads`）
+### 5.5 断点续传与同名自动重命名（`/api/uploads`）
 | 方法与路径 | 权限 | 说明 |
 | :--- | :--- | :--- |
 | `GET /api/uploads/active` | 已登录（仅返回本人未完成任务，超管可传 `?all=true`） | 返回状态为 `uploading` 的任务及其已传分片数、进度，用于刷新/断电重启后引导恢复 |
-| `POST /api/uploads/init` | 对应目录 `can_upload` | 请求 `{folder_id, original_name, size_bytes, file_fingerprint}`；返回 `{upload_id, chunk_size, total_chunks, uploaded_chunks: number[], resumed: boolean}` |
+| `POST /api/uploads/init` | 对应空间 `can_upload` | 请求 `{folder_id, subfolder_id?, relative_path?, original_name, size_bytes, file_fingerprint}`；支持 `size_bytes >= 0`（含 0 字节文件）；按 `relative_path` 自动幂等创建子目录；若存在同名文件则自动重命名为 `name(1).ext`；返回 `{upload_id, original_name, folder_id, subfolder_id, chunk_size, total_chunks, uploaded_chunks, resumed}` |
 | `GET /api/uploads/{id}` | 任务所有者或超管 | 查询某任务的最新 `uploaded_chunks` 状态 |
 | `PUT /api/uploads/{id}/chunks/{index}` | 任务所有者 | 请求头含 `X-Chunk-SHA256`，请求体为原始二进制分片；服务端校验哈希 + `WriteAt` + `fsync` + 入库 |
-| `POST /api/uploads/{id}/complete` | 任务所有者 | 校验全部分片到齐，执行原子 `rename` 与入库，返回完整文件元数据 |
+| `POST /api/uploads/{id}/complete` | 任务所有者 | 校验全部分片到齐（支持 0 字节文件直通完结），再次确认同名自动重命名，执行原子 `rename` 与入库，返回完整文件元数据 |
 | `DELETE /api/uploads/{id}` | 任务所有者或超管 | 取消上传并清理临时文件与分片记录 |
 
-### 5.6 用户权限与系统治理（`/api/admin` & `/api/system`）
+### 5.6 用户权限、安全策略、审计与系统治理（`/api/admin` & `/api/system`）
 | 方法与路径 | 权限 | 说明 |
 | :--- | :--- | :--- |
 | `GET /api/system/health` | 公开 | 服务健康检查 `{status: "ok", https_mode, max_file_size_bytes, chunk_size_bytes}` |
+| `GET /api/system/password-policy` | 公开 | 返回当前密码复杂度策略 `{min_length (1~64), require_uppercase, require_lowercase, require_digit, require_special, disallow_username}` |
 | `GET /api/admin/storage` | `super_admin` | 磁盘总容量、已用、可用、安全保留阈值、正式文件占用、临时分片占用、未完成任务数 |
 | `POST /api/admin/uploads/gc` | `super_admin` | 清理过期未完成分片（可选 `all_stale=true` 强制清理全部超期任务） |
-| `GET /api/admin/users` | `super_admin` | 用户列表（含各自目录权限矩阵） |
-| `POST /api/admin/users` | `super_admin` | 创建普通用户 `{username, password, is_active, permissions: [{folder_id, can_download, can_upload, can_delete}]}` |
-| `PATCH /api/admin/users/{id}` | `super_admin` | 更新用户状态、重置密码或全量更新其目录权限矩阵 |
+| `GET /api/admin/users` | `super_admin` | 用户列表（含各自顶级目录权限矩阵） |
+| `POST /api/admin/users` | `super_admin` | 创建普通用户 `{username, password, is_active, permissions}`，密码按当前动态 `password_policy` 校验 |
+| `PATCH /api/admin/users/{id}` | `super_admin` | 更新用户状态、按 `password_policy` 重置密码或全量更新其目录权限矩阵 |
 | `DELETE /api/admin/users/{id}` | `super_admin` | 删除普通用户（禁止删除最后一个超管或自己） |
+| `GET /api/admin/security` | `super_admin` | 获取密码策略、防爆破配置（`ip_max_failures`、`account_max_failures`、`window_minutes`、`lock_minutes`）及当前受限/失败的 IP 与账号列表 |
+| `PUT /api/admin/security/policy` | `super_admin` | 更新动态密码复杂度策略与防爆破阈值 |
+| `POST /api/admin/security/unlock` | `super_admin` | 一键解除指定或全部 IP/账号的防爆破锁定 |
+| `GET /api/admin/audit-logs` | `super_admin` | 分页检索操作审计日志（支持 `q`、`action`、`status`、`page`、`page_size`） |
 
 ---
 
@@ -216,10 +240,12 @@ PRAGMA busy_timeout = 5000;
 - **核心交互要求**：
   - 所有数字列（文件大小、速率、分片数、时间戳）启用 `font-variant-numeric: tabular-nums`。
   - 时间筛选区采用 `VaButtonToggle`（`全部` / `今天` / `近 7 天` / `近 30 天` / `自定义`）。
-  - **网盘式极简文件列表、悬浮操作与右键菜单**：`FileWorkspace` 采用极简列结构（`[复选框] | 文件名（含悬浮快捷操作与校验微标） | 大小 | 类型（跨目录搜索模式下附目录标签） | 上传时间`），消除宽表格横向溢出；取消独立的「全部可见文件」左侧导航页，改为默认直达首个可见目录，并在存在多个可见目录且输入搜索关键字时于搜索栏动态提供「当前目录 / 全部目录」范围切换开关；支持列头点击排序（文件名、大小、上传时间）及表头选中态提示（`已选中 N 个文件`），顶部目录描述栏、操作区、分页栏与表头采用固定高度占位（同时禁用表格行洗牌动画并启用 `scrollbar-gutter: stable` 与弹窗 `allow-body-scroll`）以消除切换目录、勾选或删除文件时的窗口抖动；悬停或选中行时在 `文件名` 列右侧浮现轻量操作图标（`下载`、`删除`、`··· 更多`宽松菜单，移动端保留可见入口），同时支持在文件行上右键弹出上下文菜单（`下载`、`移动到`、`重命名`、`详细信息`、`复制文件名`、`复制 SHA-256`、`删除`，多选态下提供批量下载/移动/删除快捷项，上传任务行提供暂停/继续/续传/取消），通过「详细信息」弹窗展示完整 `SHA-256`（支持一键复制）、安全校验等级、上传者、所属目录与 MIME 类型；在 `AdminConsole` 用户权限矩阵中，所有 `public` 公开目录的下载权限默认勾选并设为不可更改状态。
-  - **URL 状态同步与页面刷新保持**：`App` 将当前选中目录（`?folder=<id>`）与管理后台视图（`?view=admin-users|admin-folders|admin-storage`）双向同步至浏览器 URL 并监听 `popstate`，刷新页面或使用浏览器前进/后退时自动恢复对应目录或管理视图（无指定目录或无权限时安全落回首个可见目录）。
-  - **克制提示与统一弹窗交互**：全局通知统一采用顶部居中（`top-center`）非堆叠轻提示（新提示自动替换旧提示），仅用于错误/拦截告警及剪贴板复制、密码修改、GC 释放容量等无直观视觉变更的反馈，避免在列表/目录已即时更新的操作上弹出冗余提示；全站所有危险删除确认（文件、用户、目录）均使用应用内 `<va-modal>`（启用 `allow-body-scroll` 防抖动），禁止调用浏览器原生 `window.confirm` / `alert`。
-  - **工作区拖拽与行内上传进度**：进入拥有上传权限的具体目录时启用工作区 Drag & Drop 覆盖层提示与拖拽上传；上传状态由全局常驻 `useUploadManager` 托管，在 `FileWorkspace` 文件列表顶部以置顶行内嵌展示上传进度（`大小` 列显示 `已传 / 总大小`，行内呈现速率、剩余时间、进度条、百分比与暂停/续传/取消操作；断点续传静默衔接，不弹出冗余提示并隐藏底层分片计数），完结后原地无缝切换为正式文件行；`TopNavbar` 同步提供极简全局传输状态胶囊，点击可一键跳转至对应上传目录。
+  - **网盘式极简文件列表、多级子目录树、悬浮操作与右键菜单**：`FileWorkspace` 采用极简列结构（`[复选框] | 文件名（含子文件夹行、悬浮快捷操作与校验微标） | 大小 | 类型（跨目录/递归搜索模式下附完整目录路径标签） | 上传时间`），消除宽表格横向溢出；支持目录内「新建子文件夹」、面包屑导航（`根目录 > 子目录`）、进入子目录、子目录重命名/移动/删除及与文件混合打包下载；取消独立的「全部可见文件」左侧导航页，改为默认直达首个可见目录，并在存在多个可见目录且输入搜索关键字时于搜索栏动态提供「当前目录 / 全部目录」范围切换开关；支持列头点击排序（文件名、大小、上传时间）及表头选中态提示（`已选中 N 个项`），顶部目录描述栏、面包屑栏、操作区、分页栏与表头采用固定高度占位（同时禁用表格行洗牌动画并启用 `scrollbar-gutter: stable` 与弹窗 `allow-body-scroll`）以消除切换目录、勾选或删除文件时的窗口抖动；悬停或选中行时在 `文件名` 列右侧浮现轻量操作图标（`下载`、`删除`、`··· 更多`宽松菜单，移动端保留可见入口），同时支持在文件或子目录行上右键弹出上下文菜单，通过「详细信息」弹窗展示完整 `SHA-256`（支持一键复制）、安全校验等级、上传者、所属目录路径与 MIME 类型；在 `AdminConsole` 用户权限矩阵中，所有 `public` 公开目录的下载权限默认勾选并设为不可更改状态。
+  - **URL 状态同步与页面刷新保持**：`App` 将当前选中目录（`?folder=<id>&sub=<sub_id>`）与管理后台视图（`?view=admin-users|admin-folders|admin-storage|admin-security`）双向同步至浏览器 URL 并监听 `popstate`，刷新页面或使用浏览器前进/后退时自动恢复对应目录层级或管理视图（无指定目录或无权限时安全落回首个可见目录）。
+  - **克制提示与统一弹窗交互**：全局通知统一采用顶部居中（`top-center`）非堆叠轻提示（新提示自动替换旧提示），仅用于错误/拦截告警及剪贴板复制、密码修改、GC 释放容量、防爆破解锁等无直观视觉变更的反馈，避免在列表/目录已即时更新的操作上弹出冗余提示；全站所有危险删除确认（文件、子目录、用户、目录）均使用应用内 `<va-modal>`（启用 `allow-body-scroll` 防抖动），禁止调用浏览器原生 `window.confirm` / `alert`。
+  - **工作区拖拽与文件夹上传队列**：进入拥有上传权限的具体目录或子目录时启用自适应深浅主题的工作区 Drag & Drop 覆盖层提示，支持「上传文件」与「上传文件夹」（`webkitdirectory`）及拖拽文件夹树（`webkitGetAsEntry` 递归解析并携带 `relative_path`）；上传状态由全局常驻 `useUploadManager` 托管，实施文件级并发排队（最多 3 个文件并发）与单分片指数退避重试（最多 3 次），在 `FileWorkspace` 文件列表顶部以置顶行内嵌展示上传进度（`大小` 列显示 `已传 / 总大小`，行内呈现速率、剩余时间、进度条、百分比与暂停/续传/取消操作；同名文件自动重命名后同步显示最终文件名；断点续传静默衔接，不弹出冗余提示并隐藏底层分片计数），完结后原地无缝切换为正式文件行；`TopNavbar` 同步提供极简全局传输状态胶囊，点击可一键跳转至对应上传目录。
+  - **顶部导航栏与账户菜单规范**：`TopNavbar` 在 HTTPS 环境下隐藏冗余的加密状态徽标（仅在非安全 HTTP 明文模式下展示 `HTTP 明文模式` 提示）；账户下拉菜单采用宽松卡片式布局，具备垂直安全间距（`offset`）、顶部账号身份与角色信息区、分割线及充足的菜单项内边距（`修改密码` / `退出登录`），点击菜单项后自动收起菜单；`LoginModal` 修改密码弹窗与 `AdminConsole` 新建/重置密码弹窗均实时读取 `password_policy` 并逐条展示实时校验打勾状态。
+  - **管理控制台单一导航与安全治理**：超级管理员的「用户与权限矩阵」「目录空间管理」「存储与分片治理」「安全与审计」统一由左侧 `SidebarNav`「管理控制台」分组直达切换，`AdminConsole` 按需异步加载并直接渲染对应管理卡片（不重复展示顶部的横幅与 Tab 切换条）；其中「安全与审计」集中提供动态密码复杂度配置、防爆破参数配置与实时锁定列表/一键解锁、以及操作审计日志检索。
 
 ---
 

@@ -114,6 +114,7 @@ func (a *App) CreateFolder(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id, _ := res.LastInsertId()
+	auth.RecordAudit(a.DB, &u.ID, u.Username, "folder_create", "folder", strconv.FormatInt(id, 10), req.Name, req.Visibility, clientIP(r), "success")
 	middleware.WriteJSON(w, http.StatusCreated, FolderView{
 		ID:          id,
 		Name:        req.Name,
@@ -127,6 +128,7 @@ func (a *App) CreateFolder(w http.ResponseWriter, r *http.Request) {
 
 // UpdateFolder updates folder name, description, or visibility (super_admin only).
 func (a *App) UpdateFolder(w http.ResponseWriter, r *http.Request) {
+	u := middleware.UserFromContext(r.Context())
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil || id <= 0 {
 		middleware.WriteError(w, http.StatusBadRequest, "INVALID_ID", "无效的目录 ID")
@@ -184,6 +186,7 @@ func (a *App) UpdateFolder(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	auth.RecordAudit(a.DB, &u.ID, u.Username, "folder_update", "folder", strconv.FormatInt(id, 10), curName, curVis, clientIP(r), "success")
 	middleware.WriteJSON(w, http.StatusOK, FolderView{
 		ID:          id,
 		Name:        curName,
@@ -197,6 +200,7 @@ func (a *App) UpdateFolder(w http.ResponseWriter, r *http.Request) {
 
 // DeleteFolder deletes a folder (requires ?force=true if non-empty) and cleans up its physical files.
 func (a *App) DeleteFolder(w http.ResponseWriter, r *http.Request) {
+	u := middleware.UserFromContext(r.Context())
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil || id <= 0 {
 		middleware.WriteError(w, http.StatusBadRequest, "INVALID_ID", "无效的目录 ID")
@@ -255,5 +259,6 @@ func (a *App) DeleteFolder(w http.ResponseWriter, r *http.Request) {
 		a.Storage.RemoveTempFile(p)
 	}
 
+	auth.RecordAudit(a.DB, &u.ID, u.Username, "folder_delete", "folder", strconv.FormatInt(id, 10), "", "", clientIP(r), "success")
 	middleware.WriteJSON(w, http.StatusOK, map[string]any{"deleted": true})
 }

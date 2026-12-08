@@ -34,7 +34,9 @@
           ref="workspaceRef"
           :folders="folders"
           :selected-folder-id="selectedFolderId"
-          @upload-files="handleUploadFiles"
+          :selected-subfolder-id="selectedSubfolderId"
+          @select-subfolder="selectSubfolder"
+          @upload-entries="handleUploadEntries"
           @refresh-folders="refreshFolders"
           @notify="notify"
         />
@@ -43,7 +45,6 @@
           v-else-if="user?.role === 'super_admin'"
           :active-tab="activeView"
           :folders="folders"
-          @update:active-tab="selectAdmin($event)"
           @refresh-folders="refreshFolders"
           @refresh-storage="onAdminStorageRefreshed"
           @notify="notify"
@@ -55,55 +56,70 @@
   <LoginModal
     v-model="authModalOpen"
     :mode="authModalMode"
+    :current-username="user?.username"
     @success="onAuthSuccess"
   />
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useColors, useToast } from 'vuestic-ui'
 import { api, type DiskUsage, type FolderView, type UserInfo } from './api/client'
-import { useUploadManager } from './composables/useUploadManager'
+import { useUploadManager, type EnqueueUploadEntry } from './composables/useUploadManager'
 import TopNavbar from './components/TopNavbar.vue'
 import SidebarNav from './components/SidebarNav.vue'
 import FileWorkspace from './components/FileWorkspace.vue'
 import LoginModal from './components/LoginModal.vue'
-import AdminConsole from './components/AdminConsole.vue'
+
+const AdminConsole = defineAsyncComponent(() => import('./components/AdminConsole.vue'))
 
 const { applyPreset } = useColors()
 const { init: initToast, closeAll: closeAllToasts } = useToast()
 
-type ActiveView = 'files' | 'admin-users' | 'admin-folders' | 'admin-storage'
-const ADMIN_VIEWS = new Set<ActiveView>(['admin-users', 'admin-folders', 'admin-storage'])
+type ActiveView = 'files' | 'admin-users' | 'admin-folders' | 'admin-storage' | 'admin-security'
+const ADMIN_VIEWS = new Set<ActiveView>(['admin-users', 'admin-folders', 'admin-storage', 'admin-security'])
 
-function parseRouteFromUrl(): { view: ActiveView; folderId: number | null } {
+function parseRouteFromUrl(): { view: ActiveView; folderId: number | null; subfolderId: number | null } {
   if (typeof window === 'undefined') {
-    return { view: 'files', folderId: null }
+    return { view: 'files', folderId: null, subfolderId: null }
   }
   const params = new URLSearchParams(window.location.search)
   const rawView = params.get('view') as ActiveView | null
   if (rawView && ADMIN_VIEWS.has(rawView)) {
-    return { view: rawView, folderId: null }
+    return { view: rawView, folderId: null, subfolderId: null }
   }
   const rawFolder = params.get('folder')
+  let folderId: number | null = null
   if (rawFolder) {
     const parsed = Number(rawFolder)
     if (Number.isInteger(parsed) && parsed > 0) {
-      return { view: 'files', folderId: parsed }
+      folderId = parsed
     }
   }
-  return { view: 'files', folderId: null }
+  let subfolderId: number | null = null
+  const rawSub = params.get('sub')
+  if (rawSub && folderId != null) {
+    const parsedSub = Number(rawSub)
+    if (Number.isInteger(parsedSub) && parsedSub > 0) {
+      subfolderId = parsedSub
+    }
+  }
+  return { view: 'files', folderId, subfolderId }
 }
 
-function buildUrlForState(view: ActiveView, folderId: number | null): string {
+function buildUrlForState(view: ActiveView, folderId: number | null, subfolderId: number | null): string {
   if (typeof window === 'undefined') return '/'
   const url = new URL(window.location.href)
   url.searchParams.delete('view')
   url.searchParams.delete('folder')
+  url.searchParams.delete('sub')
   if (view !== 'files') {
     url.searchParams.set('view', view)
   } else if (folderId != null) {
     url.searchParams.set('folder', String(folderId))
+    if (subfolderId != null && subfolderId > 0) {
+      url.searchParams.set('sub', String(subfolderId))
+    }
   }
   return `${url.pathname}${url.search}${url.hash}`
 }
@@ -113,6 +129,7 @@ const initialRoute = parseRouteFromUrl()
 const user = ref<UserInfo | null>(null)
 const folders = ref<FolderView[]>([])
 const selectedFolderId = ref<number | null>(initialRoute.folderId)
+const selectedSubfolderId = ref<number | null>(initialRoute.subfolderId)
 const activeView = ref<ActiveView>(initialRoute.view)
 const diskUsage = ref<DiskUsage | null>(null)
 
@@ -128,7 +145,7 @@ const workspaceRef = ref<InstanceType<typeof FileWorkspace> | null>(null)
 
 const {
   setHandlers: setUploadHandlers,
-  enqueueFiles,
+  enqueueEntries,
   syncActiveFromServer,
   clearAllOnLogout,
 } = useUploadManager()
@@ -160,7 +177,7 @@ function openAuthModal(mode: 'login' | 'password') {
 
 function syncUrl(replace = false) {
   if (typeof window === 'undefined') return
-  const target = buildUrlForState(activeView.value, selectedFolderId.value)
+  const target = buildUrlForState(activeView.value, selectedFolderId.value, selectedSubfolderId.value)
   const current = `${window.location.pathname}${window.location.search}${window.location.hash}`
   if (target === current) return
   if (replace) {
@@ -175,6 +192,7 @@ function onPopState() {
   if (next.view !== 'files' && user.value?.role !== 'super_admin') {
     activeView.value = 'files'
     selectedFolderId.value = folders.value[0]?.id ?? null
+    selectedSubfolderId.value = null
     syncUrl(true)
     return
   }
@@ -182,12 +200,14 @@ function onPopState() {
     if (next.folderId == null || !folders.value.some((f) => f.id === next.folderId)) {
       activeView.value = 'files'
       selectedFolderId.value = folders.value[0].id
+      selectedSubfolderId.value = null
       syncUrl(true)
       return
     }
   }
   activeView.value = next.view
   selectedFolderId.value = next.folderId
+  selectedSubfolderId.value = next.subfolderId
 }
 
 function goHome() {
@@ -196,12 +216,19 @@ function goHome() {
 
 function selectFolder(folderId: number | null) {
   selectedFolderId.value = folderId ?? folders.value[0]?.id ?? null
+  selectedSubfolderId.value = null
   activeView.value = 'files'
   syncUrl(false)
   if (isMobile.value) sidebarOpen.value = false
 }
 
-function selectAdmin(view: 'admin-users' | 'admin-folders' | 'admin-storage') {
+function selectSubfolder(subfolderId: number | null) {
+  selectedSubfolderId.value = subfolderId
+  activeView.value = 'files'
+  syncUrl(false)
+}
+
+function selectAdmin(view: 'admin-users' | 'admin-folders' | 'admin-storage' | 'admin-security') {
   activeView.value = view
   syncUrl(false)
   if (isMobile.value) sidebarOpen.value = false
@@ -212,12 +239,14 @@ async function refreshFolders() {
     folders.value = await api.listFolders()
     if (folders.value.length === 0) {
       selectedFolderId.value = null
+      selectedSubfolderId.value = null
       syncUrl(true)
     } else if (
       selectedFolderId.value == null ||
       !folders.value.some((f) => f.id === selectedFolderId.value)
     ) {
       selectedFolderId.value = folders.value[0].id
+      selectedSubfolderId.value = null
       syncUrl(true)
     }
   } catch (err: any) {
@@ -281,14 +310,15 @@ async function handleLogout() {
   diskUsage.value = null
   activeView.value = 'files'
   selectedFolderId.value = null
+  selectedSubfolderId.value = null
   syncUrl(true)
   clearAllOnLogout()
   await refreshFolders()
   await workspaceRef.value?.loadFiles(1)
 }
 
-function handleUploadFiles(fileList: FileList, folderId: number, folderName: string) {
-  enqueueFiles(fileList, folderId, folderName, user.value?.username || '当前用户')
+function handleUploadEntries(entries: EnqueueUploadEntry[], folderId: number, folderName: string, subfolderId: number | null) {
+  enqueueEntries(entries, folderId, folderName, subfolderId, user.value?.username || '当前用户')
 }
 
 async function onUploadCompleted() {

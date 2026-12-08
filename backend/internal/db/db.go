@@ -97,6 +97,16 @@ CREATE TABLE IF NOT EXISTS folders (
 	updated_at INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS subfolders (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	root_folder_id INTEGER NOT NULL REFERENCES folders(id) ON DELETE CASCADE,
+	parent_id INTEGER REFERENCES subfolders(id) ON DELETE CASCADE,
+	name TEXT NOT NULL,
+	created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+	created_at INTEGER NOT NULL,
+	updated_at INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS folder_permissions (
 	user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
 	folder_id INTEGER NOT NULL REFERENCES folders(id) ON DELETE CASCADE,
@@ -109,6 +119,7 @@ CREATE TABLE IF NOT EXISTS folder_permissions (
 CREATE TABLE IF NOT EXISTS files (
 	id TEXT PRIMARY KEY,
 	folder_id INTEGER NOT NULL REFERENCES folders(id) ON DELETE CASCADE,
+	subfolder_id INTEGER REFERENCES subfolders(id) ON DELETE CASCADE,
 	original_name TEXT NOT NULL,
 	storage_key TEXT NOT NULL UNIQUE,
 	size_bytes INTEGER NOT NULL,
@@ -123,6 +134,7 @@ CREATE TABLE IF NOT EXISTS files (
 CREATE TABLE IF NOT EXISTS upload_sessions (
 	id TEXT PRIMARY KEY,
 	folder_id INTEGER NOT NULL REFERENCES folders(id) ON DELETE CASCADE,
+	subfolder_id INTEGER REFERENCES subfolders(id) ON DELETE CASCADE,
 	user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
 	original_name TEXT NOT NULL,
 	size_bytes INTEGER NOT NULL,
@@ -145,14 +157,87 @@ CREATE TABLE IF NOT EXISTS upload_chunks (
 	PRIMARY KEY (upload_id, chunk_index)
 );
 
+CREATE TABLE IF NOT EXISTS system_settings (
+	key TEXT PRIMARY KEY,
+	value TEXT NOT NULL,
+	updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS login_attempts (
+	kind TEXT NOT NULL CHECK(kind IN ('ip', 'account')),
+	target_key TEXT NOT NULL,
+	fail_count INTEGER NOT NULL DEFAULT 0,
+	lock_level INTEGER NOT NULL DEFAULT 0,
+	first_fail_at INTEGER NOT NULL,
+	last_fail_at INTEGER NOT NULL,
+	locked_until INTEGER NOT NULL DEFAULT 0,
+	last_ip TEXT NOT NULL DEFAULT '',
+	PRIMARY KEY (kind, target_key)
+);
+
+CREATE TABLE IF NOT EXISTS audit_logs (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	actor_id INTEGER,
+	actor_name TEXT NOT NULL DEFAULT '',
+	action TEXT NOT NULL,
+	target_type TEXT NOT NULL DEFAULT '',
+	target_id TEXT NOT NULL DEFAULT '',
+	target_name TEXT NOT NULL DEFAULT '',
+	detail TEXT NOT NULL DEFAULT '',
+	ip_addr TEXT NOT NULL DEFAULT '',
+	status TEXT NOT NULL CHECK(status IN ('success', 'failed', 'blocked')) DEFAULT 'success',
+	created_at INTEGER NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_subfolders_root_top ON subfolders(root_folder_id, name COLLATE NOCASE) WHERE parent_id IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_subfolders_parent_name ON subfolders(parent_id, name COLLATE NOCASE) WHERE parent_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_subfolders_parent ON subfolders(root_folder_id, parent_id);
 CREATE INDEX IF NOT EXISTS idx_files_folder_created ON files(folder_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_files_created ON files(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_files_name ON files(original_name COLLATE NOCASE);
 CREATE INDEX IF NOT EXISTS idx_upload_resume ON upload_sessions(user_id, folder_id, file_fingerprint, status);
+CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_audit_action ON audit_logs(action, created_at DESC);
 `
 	if _, err := conn.Exec(schema); err != nil {
 		return fmt.Errorf("migrate schema: %w", err)
+	}
+	if err := ensureColumn(conn, "files", "subfolder_id", "INTEGER REFERENCES subfolders(id) ON DELETE CASCADE"); err != nil {
+		return err
+	}
+	if err := ensureColumn(conn, "upload_sessions", "subfolder_id", "INTEGER REFERENCES subfolders(id) ON DELETE CASCADE"); err != nil {
+		return err
+	}
+	if _, err := conn.Exec(`CREATE INDEX IF NOT EXISTS idx_files_subfolder ON files(folder_id, subfolder_id, created_at DESC)`); err != nil {
+		return fmt.Errorf("create files subfolder index: %w", err)
+	}
+	if _, err := conn.Exec(`CREATE INDEX IF NOT EXISTS idx_upload_resume_sub ON upload_sessions(user_id, folder_id, subfolder_id, file_fingerprint, status)`); err != nil {
+		return fmt.Errorf("create upload resume subfolder index: %w", err)
+	}
+	return nil
+}
+
+func ensureColumn(conn *sql.DB, table, column, definition string) error {
+	rows, err := conn.Query(fmt.Sprintf(`PRAGMA table_info(%s)`, table))
+	if err != nil {
+		return fmt.Errorf("pragma table_info(%s): %w", table, err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid int
+		var name, colType string
+		var notNull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			return fmt.Errorf("scan table_info(%s): %w", table, err)
+		}
+		if name == column {
+			return nil
+		}
+	}
+	if _, err := conn.Exec(fmt.Sprintf(`ALTER TABLE %s ADD COLUMN %s %s`, table, column, definition)); err != nil {
+		return fmt.Errorf("add column %s.%s: %w", table, column, err)
 	}
 	return nil
 }
@@ -206,6 +291,13 @@ func seedDefaults(conn *sql.DB, cfg config.Config) error {
 			return fmt.Errorf("seed default folders: %w", err)
 		}
 	}
+
+	_, _ = conn.Exec(
+		`INSERT OR IGNORE INTO system_settings (key, value, updated_at) VALUES
+		 ('password_policy', '{"min_length":6,"require_uppercase":false,"require_lowercase":false,"require_digit":false,"require_special":false,"disallow_username":false}', ?),
+		 ('brute_force_policy', '{"ip_max_failures":10,"account_max_failures":5,"window_minutes":5,"lock_minutes":5}', ?)`,
+		now, now,
+	)
 
 	return nil
 }

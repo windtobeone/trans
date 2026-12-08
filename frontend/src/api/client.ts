@@ -25,9 +25,28 @@ export interface FolderView {
   updated_at: number
 }
 
+export interface SubfolderView {
+  id: number
+  root_folder_id: number
+  parent_id: number | null
+  name: string
+  file_count: number
+  subfolder_count: number
+  total_bytes: number
+  created_at: number
+  updated_at: number
+}
+
+export interface BreadcrumbItem {
+  id: number | null
+  name: string
+}
+
 export interface FileView {
   id: string
   folder_id: number
+  subfolder_id: number | null
+  subfolder_path?: string
   folder_name: string
   folder_visibility: 'public' | 'private'
   original_name: string
@@ -65,10 +84,68 @@ export interface ActiveUploadView {
 
 export interface InitUploadResponse {
   upload_id: string
+  original_name: string
+  folder_id: number
+  subfolder_id: number | null
   chunk_size: number
   total_chunks: number
   uploaded_chunks: number[]
   resumed: boolean
+}
+
+export interface PasswordPolicy {
+  min_length: number
+  require_uppercase: boolean
+  require_lowercase: boolean
+  require_digit: boolean
+  require_special: boolean
+  disallow_username: boolean
+}
+
+export interface BruteForcePolicy {
+  ip_max_failures: number
+  account_max_failures: number
+  window_minutes: number
+  lock_minutes: number
+}
+
+export interface LoginAttemptRecord {
+  kind: 'ip' | 'account'
+  target_key: string
+  fail_count: number
+  lock_level: number
+  first_fail_at: number
+  last_fail_at: number
+  locked_until: number
+  last_ip: string
+  is_locked: boolean
+}
+
+export interface AdminSecurityOverview {
+  password_policy: PasswordPolicy
+  brute_force_policy: BruteForcePolicy
+  attempts: LoginAttemptRecord[]
+}
+
+export interface AuditLogView {
+  id: number
+  actor_id: number | null
+  actor_name: string
+  action: string
+  target_type: string
+  target_id: string
+  target_name: string
+  detail: string
+  ip_addr: string
+  status: 'success' | 'failed' | 'blocked'
+  created_at: number
+}
+
+export interface AuditLogListResponse {
+  items: AuditLogView[]
+  total: number
+  page: number
+  page_size: number
 }
 
 export interface FolderPermInput {
@@ -179,8 +256,42 @@ export const api = {
       method: 'DELETE',
     }),
 
+  listSubfolders: (folderId: number, parentId?: number | null) => {
+    const qs = new URLSearchParams({ folder_id: String(folderId) })
+    if (parentId != null && parentId > 0) qs.set('parent_id', String(parentId))
+    return request<{ subfolders: SubfolderView[]; breadcrumbs: BreadcrumbItem[] }>(`/api/subfolders?${qs.toString()}`)
+  },
+
+  createSubfolder: (payload: { folder_id: number; parent_id?: number | null; name: string }) =>
+    request<SubfolderView>('/api/subfolders', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  ensureSubfolderPath: (payload: { folder_id: number; parent_id?: number | null; relative_path: string }) =>
+    request<{ subfolder_id: number | null }>('/api/subfolders/ensure', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  updateSubfolder: (
+    id: number,
+    payload: { name?: string; target_folder_id?: number; target_parent_id?: number | null; move_to_root?: boolean },
+  ) =>
+    request<SubfolderView>(`/api/subfolders/${id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  deleteSubfolder: (id: number) =>
+    request<{ deleted: boolean }>(`/api/subfolders/${id}`, { method: 'DELETE' }),
+
   listFiles: (params: {
     folder_id?: number | null
+    subfolder_id?: number | null
     q?: string
     start_time?: number | null
     end_time?: number | null
@@ -191,6 +302,7 @@ export const api = {
   }) => {
     const qs = new URLSearchParams()
     if (params.folder_id) qs.set('folder_id', String(params.folder_id))
+    if (params.subfolder_id != null && params.subfolder_id > 0) qs.set('subfolder_id', String(params.subfolder_id))
     if (params.q?.trim()) qs.set('q', params.q.trim())
     if (params.start_time != null) qs.set('start_time', String(params.start_time))
     if (params.end_time != null) qs.set('end_time', String(params.end_time))
@@ -201,18 +313,23 @@ export const api = {
     return request<FileListResponse>(`/api/files?${qs.toString()}`)
   },
 
-  updateFile: (id: string, payload: { original_name?: string; folder_id?: number }) =>
+  updateFile: (id: string, payload: { original_name?: string; folder_id?: number; subfolder_id?: number | null }) =>
     request<FileView>(`/api/files/${id}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     }),
 
-  batchMoveFiles: (file_ids: string[], target_folder_id: number) =>
+  batchMoveFiles: (payload: {
+    file_ids?: string[]
+    subfolder_ids?: number[]
+    target_folder_id: number
+    target_subfolder_id?: number | null
+  }) =>
     request<{ moved_count: number }>('/api/files/batch-move', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ file_ids, target_folder_id }),
+      body: JSON.stringify(payload),
     }),
 
   deleteFile: (id: string) =>
@@ -227,16 +344,25 @@ export const api = {
 
   downloadUrl: (id: string) => `/api/files/${id}/download`,
 
-  triggerBatchDownload: (fileIds: string[]) => {
+  triggerBatchDownload: (fileIds: string[], subfolderIds: number[] = []) => {
     const form = document.createElement('form')
     form.method = 'POST'
     form.action = '/api/files/batch-download'
     form.style.display = 'none'
-    const input = document.createElement('input')
-    input.type = 'hidden'
-    input.name = 'file_ids'
-    input.value = fileIds.join(',')
-    form.appendChild(input)
+    if (fileIds.length > 0) {
+      const input = document.createElement('input')
+      input.type = 'hidden'
+      input.name = 'file_ids'
+      input.value = fileIds.join(',')
+      form.appendChild(input)
+    }
+    if (subfolderIds.length > 0) {
+      const subInput = document.createElement('input')
+      subInput.type = 'hidden'
+      subInput.name = 'subfolder_ids'
+      subInput.value = subfolderIds.join(',')
+      form.appendChild(subInput)
+    }
     document.body.appendChild(form)
     form.submit()
     document.body.removeChild(form)
@@ -247,6 +373,8 @@ export const api = {
 
   initUpload: (payload: {
     folder_id: number
+    subfolder_id?: number | null
+    relative_path?: string
     original_name: string
     size_bytes: number
     file_fingerprint: string
@@ -370,4 +498,38 @@ export const api = {
 
   deleteUser: (id: number) =>
     request<{ deleted: boolean }>(`/api/admin/users/${id}`, { method: 'DELETE' }),
+
+  getPasswordPolicy: () => request<PasswordPolicy>('/api/system/password-policy'),
+
+  getAdminSecurity: () => request<AdminSecurityOverview>('/api/admin/security'),
+
+  updateSecurityPolicy: (payload: {
+    password_policy?: PasswordPolicy
+    brute_force_policy?: BruteForcePolicy
+  }) =>
+    request<{ password_policy: PasswordPolicy; brute_force_policy: BruteForcePolicy }>(
+      '/api/admin/security/policy',
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  unlockSecurity: (payload: { kind?: 'ip' | 'account'; target_key?: string; unlock_all?: boolean }) =>
+    request<{ cleared: number }>('/api/admin/security/unlock', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  listAuditLogs: (params: { q?: string; action?: string; status?: string; page?: number; page_size?: number }) => {
+    const qs = new URLSearchParams()
+    if (params.q?.trim()) qs.set('q', params.q.trim())
+    if (params.action) qs.set('action', params.action)
+    if (params.status) qs.set('status', params.status)
+    if (params.page) qs.set('page', String(params.page))
+    if (params.page_size) qs.set('page_size', String(params.page_size))
+    return request<AuditLogListResponse>(`/api/admin/audit-logs?${qs.toString()}`)
+  },
 }

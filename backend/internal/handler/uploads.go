@@ -20,6 +20,8 @@ import (
 
 type initUploadReq struct {
 	FolderID        int64  `json:"folder_id"`
+	SubfolderID     *int64 `json:"subfolder_id"`
+	RelativePath    string `json:"relative_path"`
 	OriginalName    string `json:"original_name"`
 	SizeBytes       int64  `json:"size_bytes"`
 	FileFingerprint string `json:"file_fingerprint"`
@@ -109,8 +111,8 @@ func (a *App) InitUpload(w http.ResponseWriter, r *http.Request) {
 	}
 
 	safeName := storage.SanitizeFilename(req.OriginalName)
-	if req.SizeBytes <= 0 || req.SizeBytes > a.Cfg.MaxFileSizeBytes {
-		middleware.WriteError(w, http.StatusBadRequest, "INVALID_FILE_SIZE", "文件大小必须大于 0 且不超过 20 GiB 上限")
+	if req.SizeBytes < 0 || req.SizeBytes > a.Cfg.MaxFileSizeBytes {
+		middleware.WriteError(w, http.StatusBadRequest, "INVALID_FILE_SIZE", "文件大小必须大于等于 0 且不超过 20 GiB 上限")
 		return
 	}
 	fp := strings.TrimSpace(req.FileFingerprint)
@@ -119,20 +121,63 @@ func (a *App) InitUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var baseSubID *int64
+	if req.SubfolderID != nil && *req.SubfolderID > 0 {
+		var sRoot int64
+		err := a.DB.QueryRow(`SELECT root_folder_id FROM subfolders WHERE id = ?`, *req.SubfolderID).Scan(&sRoot)
+		if errors.Is(err, sql.ErrNoRows) || sRoot != req.FolderID {
+			middleware.WriteError(w, http.StatusNotFound, "SUBFOLDER_NOT_FOUND", "目标子目录不存在")
+			return
+		}
+		if err != nil {
+			middleware.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "查询目标子目录失败")
+			return
+		}
+		v := *req.SubfolderID
+		baseSubID = &v
+	}
+
+	targetSubID := baseSubID
+	if strings.TrimSpace(req.RelativePath) != "" {
+		segs, err := parseRelativeDirSegments(req.RelativePath)
+		if err != nil {
+			middleware.WriteError(w, http.StatusBadRequest, "INVALID_PATH", err.Error())
+			return
+		}
+		if len(segs) > 0 {
+			resolvedSub, err := a.ensureSubfolderChain(req.FolderID, baseSubID, segs, u.ID)
+			if err != nil {
+				middleware.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "创建目标子目录失败")
+				return
+			}
+			targetSubID = resolvedSub
+		}
+	}
+
 	now := time.Now().Unix()
 	newExpiry := now + int64(a.Cfg.UploadExpiryHours)*3600
 
-	// Check for existing matching session to resume seamlessly.
-	var existID, existTmp string
+	// Check for existing matching session (same user, folder, subfolder, size, fingerprint) to resume seamlessly.
+	var existID, existOrigName, existTmp string
 	var existChunkSize int64
 	var existTotal int
-	err = a.DB.QueryRow(`
-		SELECT id, chunk_size, total_chunks, temp_path
-		FROM upload_sessions
-		WHERE user_id = ? AND folder_id = ? AND original_name = ? AND size_bytes = ? AND file_fingerprint = ?
-		  AND status = 'uploading' AND expires_at > ?
-		ORDER BY updated_at DESC LIMIT 1
-	`, u.ID, req.FolderID, safeName, req.SizeBytes, fp, now).Scan(&existID, &existChunkSize, &existTotal, &existTmp)
+	if targetSubID == nil {
+		err = a.DB.QueryRow(`
+			SELECT id, original_name, chunk_size, total_chunks, temp_path
+			FROM upload_sessions
+			WHERE user_id = ? AND folder_id = ? AND subfolder_id IS NULL AND size_bytes = ? AND file_fingerprint = ?
+			  AND status = 'uploading' AND expires_at > ?
+			ORDER BY updated_at DESC LIMIT 1
+		`, u.ID, req.FolderID, req.SizeBytes, fp, now).Scan(&existID, &existOrigName, &existChunkSize, &existTotal, &existTmp)
+	} else {
+		err = a.DB.QueryRow(`
+			SELECT id, original_name, chunk_size, total_chunks, temp_path
+			FROM upload_sessions
+			WHERE user_id = ? AND folder_id = ? AND subfolder_id = ? AND size_bytes = ? AND file_fingerprint = ?
+			  AND status = 'uploading' AND expires_at > ?
+			ORDER BY updated_at DESC LIMIT 1
+		`, u.ID, req.FolderID, *targetSubID, req.SizeBytes, fp, now).Scan(&existID, &existOrigName, &existChunkSize, &existTotal, &existTmp)
+	}
 
 	if err == nil {
 		uploadedChunks, err := a.fetchUploadedChunks(existID)
@@ -148,7 +193,6 @@ func (a *App) InitUpload(w http.ResponseWriter, r *http.Request) {
 			middleware.WriteError(w, http.StatusInsufficientStorage, "INSUFFICIENT_DISK_SPACE", "服务器磁盘可用空间不足，已触发安全水位保护")
 			return
 		}
-		// Ensure temp file exists in case of clean file creation before any chunk landed.
 		if f, err := os.OpenFile(a.Storage.TmpFullPath(existTmp), os.O_CREATE|os.O_WRONLY, 0o640); err == nil {
 			_ = f.Close()
 		}
@@ -156,6 +200,9 @@ func (a *App) InitUpload(w http.ResponseWriter, r *http.Request) {
 
 		middleware.WriteJSON(w, http.StatusOK, map[string]any{
 			"upload_id":       existID,
+			"original_name":   existOrigName,
+			"folder_id":       req.FolderID,
+			"subfolder_id":    targetSubID,
 			"chunk_size":      existChunkSize,
 			"total_chunks":    existTotal,
 			"uploaded_chunks": uploadedChunks,
@@ -173,9 +220,18 @@ func (a *App) InitUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	resolvedName, err := resolveUniqueFilename(a.DB, req.FolderID, targetSubID, safeName)
+	if err != nil {
+		middleware.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "解析唯一文件名失败")
+		return
+	}
+
 	uploadID := uuid.NewString()
 	chunkSize := a.Cfg.ChunkSizeBytes
-	totalChunks := int((req.SizeBytes + chunkSize - 1) / chunkSize)
+	totalChunks := 0
+	if req.SizeBytes > 0 {
+		totalChunks = int((req.SizeBytes + chunkSize - 1) / chunkSize)
+	}
 	tmpRel := uploadID + ".part"
 
 	f, err := os.OpenFile(a.Storage.TmpFullPath(tmpRel), os.O_CREATE|os.O_WRONLY, 0o640)
@@ -185,10 +241,14 @@ func (a *App) InitUpload(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = f.Close()
 
+	var subArg any
+	if targetSubID != nil {
+		subArg = *targetSubID
+	}
 	_, err = a.DB.Exec(`
-		INSERT INTO upload_sessions (id, folder_id, user_id, original_name, size_bytes, chunk_size, total_chunks, file_fingerprint, temp_path, status, created_at, updated_at, expires_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'uploading', ?, ?, ?)
-	`, uploadID, req.FolderID, u.ID, safeName, req.SizeBytes, chunkSize, totalChunks, fp, tmpRel, now, now, newExpiry)
+		INSERT INTO upload_sessions (id, folder_id, subfolder_id, user_id, original_name, size_bytes, chunk_size, total_chunks, file_fingerprint, temp_path, status, created_at, updated_at, expires_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'uploading', ?, ?, ?)
+	`, uploadID, req.FolderID, subArg, u.ID, resolvedName, req.SizeBytes, chunkSize, totalChunks, fp, tmpRel, now, now, newExpiry)
 	if err != nil {
 		a.Storage.RemoveTempFile(tmpRel)
 		middleware.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "创建上传会话失败")
@@ -197,6 +257,9 @@ func (a *App) InitUpload(w http.ResponseWriter, r *http.Request) {
 
 	middleware.WriteJSON(w, http.StatusCreated, map[string]any{
 		"upload_id":       uploadID,
+		"original_name":   resolvedName,
+		"folder_id":       req.FolderID,
+		"subfolder_id":    targetSubID,
 		"chunk_size":      chunkSize,
 		"total_chunks":    totalChunks,
 		"uploaded_chunks": []int{},
@@ -341,12 +404,13 @@ func (a *App) CompleteUpload(w http.ResponseWriter, r *http.Request) {
 	defer unlock()
 
 	var ownerID, folderID, sizeBytes int64
+	var subNull sql.NullInt64
 	var totalChunks int
 	var origName, tmpRel, status string
 	err := a.DB.QueryRow(`
-		SELECT user_id, folder_id, original_name, size_bytes, total_chunks, temp_path, status
+		SELECT user_id, folder_id, subfolder_id, original_name, size_bytes, total_chunks, temp_path, status
 		FROM upload_sessions WHERE id = ?
-	`, uploadID).Scan(&ownerID, &folderID, &origName, &sizeBytes, &totalChunks, &tmpRel, &status)
+	`, uploadID).Scan(&ownerID, &folderID, &subNull, &origName, &sizeBytes, &totalChunks, &tmpRel, &status)
 	if errors.Is(err, sql.ErrNoRows) {
 		middleware.WriteError(w, http.StatusNotFound, "NOT_FOUND", "上传会话不存在")
 		return
@@ -410,6 +474,14 @@ func (a *App) CompleteUpload(w http.ResponseWriter, r *http.Request) {
 		mimeType = "application/octet-stream"
 	}
 
+	var subIDPtr *int64
+	var subArg any
+	if subNull.Valid {
+		v := subNull.Int64
+		subIDPtr = &v
+		subArg = v
+	}
+
 	now := time.Now().Unix()
 	tx, err := a.DB.Begin()
 	if err != nil {
@@ -418,14 +490,20 @@ func (a *App) CompleteUpload(w http.ResponseWriter, r *http.Request) {
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	finalName, err := resolveUniqueFilename(tx, folderID, subIDPtr, origName)
+	if err != nil {
+		middleware.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "生成唯一文件名失败")
+		return
+	}
+
 	if _, err := tx.Exec(`
-		INSERT INTO files (id, folder_id, original_name, storage_key, size_bytes, mime_type, sha256, integrity_status, uploaded_by, uploaded_by_name, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, fileID, folderID, origName, storageKey, sizeBytes, mimeType, shaHex, integrityStatus, u.ID, u.Username, now); err != nil {
+		INSERT INTO files (id, folder_id, subfolder_id, original_name, storage_key, size_bytes, mime_type, sha256, integrity_status, uploaded_by, uploaded_by_name, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, fileID, folderID, subArg, finalName, storageKey, sizeBytes, mimeType, shaHex, integrityStatus, u.ID, u.Username, now); err != nil {
 		middleware.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "保存文件元数据失败")
 		return
 	}
-	if _, err := tx.Exec(`UPDATE upload_sessions SET status = 'completed', updated_at = ? WHERE id = ?`, now, uploadID); err != nil {
+	if _, err := tx.Exec(`UPDATE upload_sessions SET status = 'completed', original_name = ?, updated_at = ? WHERE id = ?`, finalName, now, uploadID); err != nil {
 		middleware.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "更新会话状态失败")
 		return
 	}
@@ -440,13 +518,17 @@ func (a *App) CompleteUpload(w http.ResponseWriter, r *http.Request) {
 
 	var folderName, folderVis string
 	_ = a.DB.QueryRow(`SELECT name, visibility FROM folders WHERE id = ?`, folderID).Scan(&folderName, &folderVis)
+	subPath := a.buildSubfolderPathString(subIDPtr)
+	auth.RecordAudit(a.DB, &u.ID, u.Username, "upload_complete", "file", fileID, finalName, folderName, clientIP(r), "success")
 
 	middleware.WriteJSON(w, http.StatusCreated, FileView{
 		ID:               fileID,
 		FolderID:         folderID,
+		SubfolderID:      subIDPtr,
+		SubfolderPath:    subPath,
 		FolderName:       folderName,
 		FolderVisibility: folderVis,
-		OriginalName:     origName,
+		OriginalName:     finalName,
 		SizeBytes:        sizeBytes,
 		MimeType:         mimeType,
 		SHA256:           shaHex,

@@ -98,6 +98,7 @@ func (a *App) ListUsers(w http.ResponseWriter, r *http.Request) {
 
 // CreateUser creates a regular user and assigns initial folder permissions (super_admin only).
 func (a *App) CreateUser(w http.ResponseWriter, r *http.Request) {
+	actor := middleware.UserFromContext(r.Context())
 	var req createUserReq
 	if err := decodeJSON(r, &req); err != nil {
 		middleware.WriteError(w, http.StatusBadRequest, "INVALID_JSON", "请求体格式无效")
@@ -108,8 +109,9 @@ func (a *App) CreateUser(w http.ResponseWriter, r *http.Request) {
 		middleware.WriteError(w, http.StatusBadRequest, "INVALID_USERNAME", "用户名不能为空且不超过 48 个字符")
 		return
 	}
-	if len(req.Password) < 6 {
-		middleware.WriteError(w, http.StatusBadRequest, "WEAK_PASSWORD", "密码长度至少为 6 位")
+	policy := auth.LoadPasswordPolicy(a.DB)
+	if err := auth.ValidatePassword(req.Password, req.Username, policy); err != nil {
+		middleware.WriteError(w, http.StatusBadRequest, "WEAK_PASSWORD", err.Error())
 		return
 	}
 
@@ -158,6 +160,8 @@ func (a *App) CreateUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	auth.RecordAudit(a.DB, &actor.ID, actor.Username, "user_create", "user", strconv.FormatInt(uid, 10), req.Username, "", clientIP(r), "success")
+
 	middleware.WriteJSON(w, http.StatusCreated, UserWithPerms{
 		User: auth.User{
 			ID:        uid,
@@ -186,9 +190,9 @@ func (a *App) UpdateUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var role string
+	var targetUsername, role string
 	var active int
-	err = a.DB.QueryRow(`SELECT role, is_active FROM users WHERE id = ?`, id).Scan(&role, &active)
+	err = a.DB.QueryRow(`SELECT username, role, is_active FROM users WHERE id = ?`, id).Scan(&targetUsername, &role, &active)
 	if errors.Is(err, sql.ErrNoRows) {
 		middleware.WriteError(w, http.StatusNotFound, "NOT_FOUND", "用户不存在")
 		return
@@ -226,8 +230,9 @@ func (a *App) UpdateUser(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if req.Password != nil && *req.Password != "" {
-		if len(*req.Password) < 6 {
-			middleware.WriteError(w, http.StatusBadRequest, "WEAK_PASSWORD", "密码长度至少为 6 位")
+		policy := auth.LoadPasswordPolicy(a.DB)
+		if err := auth.ValidatePassword(*req.Password, targetUsername, policy); err != nil {
+			middleware.WriteError(w, http.StatusBadRequest, "WEAK_PASSWORD", err.Error())
 			return
 		}
 		hash, err := auth.HashPassword(*req.Password)
@@ -239,6 +244,7 @@ func (a *App) UpdateUser(w http.ResponseWriter, r *http.Request) {
 			middleware.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "重置密码失败")
 			return
 		}
+		_, _ = tx.Exec(`DELETE FROM sessions WHERE user_id = ?`, id)
 	}
 
 	if req.Permissions != nil && role != "super_admin" {
@@ -253,6 +259,7 @@ func (a *App) UpdateUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	auth.RecordAudit(a.DB, &actor.ID, actor.Username, "user_update", "user", strconv.FormatInt(id, 10), targetUsername, "", clientIP(r), "success")
 	middleware.WriteJSON(w, http.StatusOK, map[string]any{"updated": true})
 }
 
@@ -269,8 +276,8 @@ func (a *App) DeleteUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var role string
-	err = a.DB.QueryRow(`SELECT role FROM users WHERE id = ?`, id).Scan(&role)
+	var targetUsername, role string
+	err = a.DB.QueryRow(`SELECT username, role FROM users WHERE id = ?`, id).Scan(&targetUsername, &role)
 	if errors.Is(err, sql.ErrNoRows) {
 		middleware.WriteError(w, http.StatusNotFound, "NOT_FOUND", "用户不存在")
 		return
@@ -303,6 +310,7 @@ func (a *App) DeleteUser(w http.ResponseWriter, r *http.Request) {
 	for _, p := range tmpPaths {
 		a.Storage.RemoveTempFile(p)
 	}
+	auth.RecordAudit(a.DB, &actor.ID, actor.Username, "user_delete", "user", strconv.FormatInt(id, 10), targetUsername, "", clientIP(r), "success")
 	middleware.WriteJSON(w, http.StatusOK, map[string]any{"deleted": true})
 }
 

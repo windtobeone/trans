@@ -20,11 +20,17 @@ func NewRouter(app *handler.App) http.Handler {
 	mux.HandleFunc("GET /api/auth/me", app.Me)
 	mux.HandleFunc("PUT /api/auth/password", middleware.RequireAuth(app.ChangePassword))
 
-	// Folders
+	// Folders & Subfolders
 	mux.HandleFunc("GET /api/folders", app.ListFolders)
 	mux.HandleFunc("POST /api/folders", middleware.RequireAdmin(app.CreateFolder))
 	mux.HandleFunc("PATCH /api/folders/{id}", middleware.RequireAdmin(app.UpdateFolder))
 	mux.HandleFunc("DELETE /api/folders/{id}", middleware.RequireAdmin(app.DeleteFolder))
+
+	mux.HandleFunc("GET /api/subfolders", app.ListSubfolders)
+	mux.HandleFunc("POST /api/subfolders", middleware.RequireAuth(app.CreateSubfolder))
+	mux.HandleFunc("POST /api/subfolders/ensure", middleware.RequireAuth(app.EnsureSubfolderPath))
+	mux.HandleFunc("PATCH /api/subfolders/{id}", middleware.RequireAuth(app.UpdateSubfolder))
+	mux.HandleFunc("DELETE /api/subfolders/{id}", middleware.RequireAuth(app.DeleteSubfolder))
 
 	// Files
 	mux.HandleFunc("GET /api/files", app.ListFiles)
@@ -43,14 +49,19 @@ func NewRouter(app *handler.App) http.Handler {
 	mux.HandleFunc("POST /api/uploads/{id}/complete", middleware.RequireAuth(app.CompleteUpload))
 	mux.HandleFunc("DELETE /api/uploads/{id}", middleware.RequireAuth(app.CancelUpload))
 
-	// System & Admin
+	// System, Security & Admin
 	mux.HandleFunc("GET /api/system/health", app.Health)
+	mux.HandleFunc("GET /api/system/password-policy", app.GetPasswordPolicy)
 	mux.HandleFunc("GET /api/admin/storage", middleware.RequireAdmin(app.AdminStorage))
 	mux.HandleFunc("POST /api/admin/uploads/gc", middleware.RequireAdmin(app.AdminGC))
 	mux.HandleFunc("GET /api/admin/users", middleware.RequireAdmin(app.ListUsers))
 	mux.HandleFunc("POST /api/admin/users", middleware.RequireAdmin(app.CreateUser))
 	mux.HandleFunc("PATCH /api/admin/users/{id}", middleware.RequireAdmin(app.UpdateUser))
 	mux.HandleFunc("DELETE /api/admin/users/{id}", middleware.RequireAdmin(app.DeleteUser))
+	mux.HandleFunc("GET /api/admin/security", middleware.RequireAdmin(app.GetAdminSecurity))
+	mux.HandleFunc("PUT /api/admin/security/policy", middleware.RequireAdmin(app.UpdateSecurityPolicy))
+	mux.HandleFunc("POST /api/admin/security/unlock", middleware.RequireAdmin(app.UnlockSecurity))
+	mux.HandleFunc("GET /api/admin/audit-logs", middleware.RequireAdmin(app.ListAuditLogs))
 
 	// API 404 fallback
 	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {

@@ -47,10 +47,22 @@
           <va-input
             v-model="newPassword"
             type="password"
-            label="新密码（至少 6 位）"
+            :label="`新密码（至少 ${passwordPolicy.min_length} 位）`"
             autocomplete="new-password"
             required
           />
+          <div class="trans-pw-rules">
+            <div
+              v-for="rule in passwordChecks"
+              :key="rule.key"
+              class="trans-pw-rule"
+              :class="{ 'trans-pw-rule--ok': rule.passed }"
+            >
+              <CheckCircle2 v-if="rule.passed" :size="13" />
+              <Circle v-else :size="13" />
+              <span>{{ rule.label }}</span>
+            </div>
+          </div>
         </template>
 
         <div style="display: flex; justify-content: flex-end; gap: 10px; margin-top: 6px;">
@@ -67,12 +79,15 @@
 </template>
 
 <script setup lang="ts">
-import { ref, watch } from 'vue'
-import { api, type UserInfo } from '../api/client'
+import { computed, ref, watch } from 'vue'
+import { CheckCircle2, Circle } from 'lucide-vue-next'
+import { api, type PasswordPolicy, type UserInfo } from '../api/client'
+import { evaluatePasswordChecks } from '../utils/passwordPolicy'
 
 const props = defineProps<{
   modelValue: boolean
   mode: 'login' | 'password'
+  currentUsername?: string
 }>()
 
 const emit = defineEmits<{
@@ -86,15 +101,34 @@ const oldPassword = ref('')
 const newPassword = ref('')
 const errorMsg = ref('')
 const loading = ref(false)
+const passwordPolicy = ref<PasswordPolicy>({
+  min_length: 6,
+  require_uppercase: false,
+  require_lowercase: false,
+  require_digit: false,
+  require_special: false,
+  disallow_username: false,
+})
+
+const passwordChecks = computed(() =>
+  evaluatePasswordChecks(newPassword.value, props.currentUsername || '', passwordPolicy.value),
+)
 
 watch(
   () => props.modelValue,
-  (open) => {
+  async (open) => {
     if (open) {
       errorMsg.value = ''
       password.value = ''
       oldPassword.value = ''
       newPassword.value = ''
+      if (props.mode === 'password') {
+        try {
+          passwordPolicy.value = await api.getPasswordPolicy()
+        } catch {
+          // Keep default fallback
+        }
+      }
     }
   },
 )
@@ -119,3 +153,27 @@ async function handleSubmit() {
   }
 }
 </script>
+
+<style scoped>
+.trans-pw-rules {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(107, 104, 96, 0.06);
+  border: 1px solid var(--trans-border);
+}
+
+.trans-pw-rule {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--trans-text-secondary);
+}
+
+.trans-pw-rule--ok {
+  color: var(--trans-success);
+}
+</style>

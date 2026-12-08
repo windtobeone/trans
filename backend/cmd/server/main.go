@@ -43,8 +43,11 @@ func main() {
 		for {
 			select {
 			case <-ticker.C:
+				now := time.Now().Unix()
 				_, _, _ = eng.CleanupExpiredUploads(conn, false)
-				_, _ = conn.Exec(`DELETE FROM sessions WHERE expires_at <= ?`, time.Now().Unix())
+				_, _ = conn.Exec(`DELETE FROM sessions WHERE expires_at <= ?`, now)
+				_, _ = conn.Exec(`DELETE FROM login_attempts WHERE locked_until <= ? AND last_fail_at < ?`, now, now-7*24*3600)
+				_, _ = conn.Exec(`DELETE FROM audit_logs WHERE created_at < ?`, now-90*24*3600)
 			case <-gcStop:
 				return
 			}

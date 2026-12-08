@@ -12,6 +12,7 @@
   --trans-success: #15803d;
   --trans-warning: #d97706;
   --trans-danger: #dc2626;
+  --trans-drag-overlay: rgba(243, 241, 236, 0.88);
 }
 
 html.trans-dark {
@@ -28,6 +29,7 @@ html.trans-dark {
   --trans-success: #34d399;
   --trans-warning: #fbbf24;
   --trans-danger: #f87171;
+  --trans-drag-overlay: rgba(28, 27, 24, 0.88);
 }
 
 html {
