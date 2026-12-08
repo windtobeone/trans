@@ -3,6 +3,7 @@ package handler
 import (
 	"database/sql"
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -456,7 +457,8 @@ func (a *App) DeleteSubfolder(w http.ResponseWriter, r *http.Request) {
 
 	var rootFolderID int64
 	var subName string
-	err = a.DB.QueryRow(`SELECT root_folder_id, name FROM subfolders WHERE id = ?`, subID).Scan(&rootFolderID, &subName)
+	var parentNull sql.NullInt64
+	err = a.DB.QueryRow(`SELECT root_folder_id, name, parent_id FROM subfolders WHERE id = ?`, subID).Scan(&rootFolderID, &subName, &parentNull)
 	if errors.Is(err, sql.ErrNoRows) {
 		middleware.WriteError(w, http.StatusNotFound, "NOT_FOUND", "子目录不存在")
 		return
@@ -476,35 +478,18 @@ func (a *App) DeleteSubfolder(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	subIDs, err := a.collectSubtreeIDs(subID)
-	if err != nil {
+	loc := a.newLocationResolver()
+	var parentPtr *int64
+	if parentNull.Valid {
+		v := parentNull.Int64
+		parentPtr = &v
+	}
+	parentLoc := loc.Resolve(rootFolderID, parentPtr)
+
+	var snap deleteSnapshot
+	if err := a.appendSubtreeDeleteSnapshot(&snap, rootFolderID, subID, loc, map[string]struct{}{}, map[int64]struct{}{}); err != nil {
 		middleware.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "遍历子目录失败")
 		return
-	}
-
-	var storageKeys []string
-	var tmpPaths []string
-	for _, sid := range subIDs {
-		fRows, err := a.DB.Query(`SELECT storage_key FROM files WHERE subfolder_id = ?`, sid)
-		if err == nil {
-			for fRows.Next() {
-				var k string
-				if fRows.Scan(&k) == nil {
-					storageKeys = append(storageKeys, k)
-				}
-			}
-			_ = fRows.Close()
-		}
-		uRows, err := a.DB.Query(`SELECT temp_path FROM upload_sessions WHERE subfolder_id = ? AND status != 'completed'`, sid)
-		if err == nil {
-			for uRows.Next() {
-				var tp string
-				if uRows.Scan(&tp) == nil {
-					tmpPaths = append(tmpPaths, tp)
-				}
-			}
-			_ = uRows.Close()
-		}
 	}
 
 	if _, err := a.DB.Exec(`DELETE FROM subfolders WHERE id = ?`, subID); err != nil {
@@ -512,15 +497,104 @@ func (a *App) DeleteSubfolder(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	for _, k := range storageKeys {
+	for _, k := range snap.storageKeys {
 		a.Storage.RemoveFinalFile(k)
 	}
-	for _, tp := range tmpPaths {
+	for _, tp := range snap.tmpPaths {
 		a.Storage.RemoveTempFile(tp)
 	}
 
-	auth.RecordAudit(a.DB, &u.ID, u.Username, "subfolder_delete", "subfolder", strconv.FormatInt(subID, 10), subName, "", clientIP(r), "success")
+	detailSummary := fmt.Sprintf("空子目录 · 位置：%s", parentLoc)
+	if snap.fileCount > 0 || snap.subCount > 1 {
+		detailSummary = fmt.Sprintf("共 %d 个文件 · %d 个子目录 · %s · 位置：%s", snap.fileCount, snap.subCount, auth.FormatHumanBytes(snap.totalBytes), parentLoc)
+	}
+	auth.RecordAuditWithItems(a.DB, &u.ID, u.Username, "subfolder_delete", "subfolder", strconv.FormatInt(subID, 10), subName, detailSummary, clientIP(r), "success", snap.items)
 	middleware.WriteJSON(w, http.StatusOK, map[string]any{"deleted": true})
+}
+
+type deleteSnapshot struct {
+	storageKeys []string
+	tmpPaths    []string
+	items       []auth.AuditLogItem
+	fileCount   int64
+	subCount    int64
+	totalBytes  int64
+}
+
+func (a *App) appendSubtreeDeleteSnapshot(
+	snap *deleteSnapshot,
+	rootFolderID int64,
+	rootSubID int64,
+	loc *locationResolver,
+	seenFiles map[string]struct{},
+	seenSubs map[int64]struct{},
+) error {
+	subIDs, err := a.collectSubtreeIDs(rootSubID)
+	if err != nil {
+		return err
+	}
+	for _, sid := range subIDs {
+		if _, dup := seenSubs[sid]; dup {
+			continue
+		}
+		seenSubs[sid] = struct{}{}
+
+		var sName string
+		var pNull sql.NullInt64
+		if err := a.DB.QueryRow(`SELECT name, parent_id FROM subfolders WHERE id = ?`, sid).Scan(&sName, &pNull); err != nil {
+			continue
+		}
+		var pPtr *int64
+		if pNull.Valid {
+			v := pNull.Int64
+			pPtr = &v
+		}
+		snap.items = append(snap.items, auth.AuditLogItem{
+			ItemType: "subfolder",
+			ItemName: sName,
+			ItemPath: loc.Resolve(rootFolderID, pPtr),
+		})
+		snap.subCount++
+
+		sidPtr := sid
+		subLoc := loc.Resolve(rootFolderID, &sidPtr)
+		fRows, err := a.DB.Query(`SELECT id, original_name, size_bytes, storage_key FROM files WHERE subfolder_id = ? ORDER BY id ASC`, sid)
+		if err == nil {
+			for fRows.Next() {
+				var fid, origName, sKey string
+				var sz int64
+				if fRows.Scan(&fid, &origName, &sz, &sKey) != nil {
+					continue
+				}
+				if _, dup := seenFiles[fid]; dup {
+					continue
+				}
+				seenFiles[fid] = struct{}{}
+				snap.storageKeys = append(snap.storageKeys, sKey)
+				snap.items = append(snap.items, auth.AuditLogItem{
+					ItemType:  "file",
+					ItemName:  origName,
+					ItemPath:  subLoc,
+					SizeBytes: sz,
+				})
+				snap.fileCount++
+				snap.totalBytes += sz
+			}
+			_ = fRows.Close()
+		}
+
+		uRows, err := a.DB.Query(`SELECT temp_path FROM upload_sessions WHERE subfolder_id = ? AND status != 'completed'`, sid)
+		if err == nil {
+			for uRows.Next() {
+				var tp string
+				if uRows.Scan(&tp) == nil {
+					snap.tmpPaths = append(snap.tmpPaths, tp)
+				}
+			}
+			_ = uRows.Close()
+		}
+	}
+	return nil
 }
 
 func (a *App) ensureSubfolderChain(rootFolderID int64, baseParent *int64, segments []string, userID int64) (*int64, error) {

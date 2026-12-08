@@ -142,6 +142,8 @@ CREATE TABLE IF NOT EXISTS upload_sessions (
 	total_chunks INTEGER NOT NULL,
 	file_fingerprint TEXT NOT NULL,
 	temp_path TEXT NOT NULL,
+	batch_id TEXT NOT NULL DEFAULT '',
+	batch_label TEXT NOT NULL DEFAULT '',
 	status TEXT NOT NULL CHECK(status IN ('uploading', 'completing', 'completed', 'expired')) DEFAULT 'uploading',
 	created_at INTEGER NOT NULL,
 	updated_at INTEGER NOT NULL,
@@ -186,7 +188,19 @@ CREATE TABLE IF NOT EXISTS audit_logs (
 	detail TEXT NOT NULL DEFAULT '',
 	ip_addr TEXT NOT NULL DEFAULT '',
 	status TEXT NOT NULL CHECK(status IN ('success', 'failed', 'blocked')) DEFAULT 'success',
+	batch_id TEXT NOT NULL DEFAULT '',
+	batch_file_count INTEGER NOT NULL DEFAULT 0,
+	batch_total_bytes INTEGER NOT NULL DEFAULT 0,
 	created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS audit_log_items (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	audit_id INTEGER NOT NULL REFERENCES audit_logs(id) ON DELETE CASCADE,
+	item_type TEXT NOT NULL DEFAULT 'file',
+	item_name TEXT NOT NULL DEFAULT '',
+	item_path TEXT NOT NULL DEFAULT '',
+	size_bytes INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
@@ -199,6 +213,8 @@ CREATE INDEX IF NOT EXISTS idx_files_name ON files(original_name COLLATE NOCASE)
 CREATE INDEX IF NOT EXISTS idx_upload_resume ON upload_sessions(user_id, folder_id, file_fingerprint, status);
 CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_audit_action ON audit_logs(action, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_audit_items_audit ON audit_log_items(audit_id, id);
+CREATE INDEX IF NOT EXISTS idx_audit_items_name ON audit_log_items(item_name COLLATE NOCASE);
 `
 	if _, err := conn.Exec(schema); err != nil {
 		return fmt.Errorf("migrate schema: %w", err)
@@ -209,11 +225,29 @@ CREATE INDEX IF NOT EXISTS idx_audit_action ON audit_logs(action, created_at DES
 	if err := ensureColumn(conn, "upload_sessions", "subfolder_id", "INTEGER REFERENCES subfolders(id) ON DELETE CASCADE"); err != nil {
 		return err
 	}
+	if err := ensureColumn(conn, "upload_sessions", "batch_id", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := ensureColumn(conn, "upload_sessions", "batch_label", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := ensureColumn(conn, "audit_logs", "batch_id", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := ensureColumn(conn, "audit_logs", "batch_file_count", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := ensureColumn(conn, "audit_logs", "batch_total_bytes", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
 	if _, err := conn.Exec(`CREATE INDEX IF NOT EXISTS idx_files_subfolder ON files(folder_id, subfolder_id, created_at DESC)`); err != nil {
 		return fmt.Errorf("create files subfolder index: %w", err)
 	}
 	if _, err := conn.Exec(`CREATE INDEX IF NOT EXISTS idx_upload_resume_sub ON upload_sessions(user_id, folder_id, subfolder_id, file_fingerprint, status)`); err != nil {
 		return fmt.Errorf("create upload resume subfolder index: %w", err)
+	}
+	if _, err := conn.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_audit_batch ON audit_logs(actor_id, batch_id) WHERE batch_id != ''`); err != nil {
+		return fmt.Errorf("create audit batch index: %w", err)
 	}
 	return nil
 }

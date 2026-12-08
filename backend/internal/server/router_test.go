@@ -608,7 +608,7 @@ func TestSubfolderTreeFolderUploadAutoRenameAndZip(t *testing.T) {
 		}
 	}
 
-	// 4. Delete ProjectA recursively -> cleans up all nested files and subfolders
+	// 4. Delete ProjectA recursively -> cleans up all nested files and subfolders and records subtree audit items
 	delSub := doJSON(t, h, "DELETE", fmt.Sprintf("/api/subfolders/%d", projectAID), nil, adminCookies)
 	if delSub.Code != http.StatusOK {
 		t.Fatalf("delete subfolder failed: %d %s", delSub.Code, delSub.Body.String())
@@ -616,6 +616,242 @@ func TestSubfolderTreeFolderUploadAutoRenameAndZip(t *testing.T) {
 	afterSub := doJSON(t, h, "GET", fmt.Sprintf("/api/subfolders?folder_id=%d", pubID), nil, nil)
 	if strings.Contains(afterSub.Body.String(), "ProjectA") {
 		t.Fatalf("ProjectA should be deleted, got %s", afterSub.Body.String())
+	}
+	subDelAudit := doJSON(t, h, "GET", "/api/admin/audit-logs?action=subfolder_delete&q=.gitkeep", nil, adminCookies)
+	var subDelAuditResp struct {
+		Data struct {
+			Total int                    `json:"total"`
+			Items []handler.AuditLogView `json:"items"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(subDelAudit.Body.Bytes(), &subDelAuditResp)
+	if subDelAuditResp.Data.Total != 1 || len(subDelAuditResp.Data.Items) != 1 || subDelAuditResp.Data.Items[0].TargetName != "ProjectA" || subDelAuditResp.Data.Items[0].ItemCount != 5 {
+		t.Fatalf("expected subfolder_delete audit with ProjectA and item_count=5, got %+v", subDelAuditResp.Data)
+	}
+
+	// 5. Batch upload audit aggregation & batch delete audit items tracking
+	var uploadedFileIDs []string
+	for idx, fname := range []string{"a.txt", "b.txt"} {
+		bInit := doJSON(t, h, "POST", "/api/uploads/init", map[string]any{
+			"folder_id":        pubID,
+			"relative_path":    "AggBatch",
+			"original_name":    fname,
+			"size_bytes":       4,
+			"file_fingerprint": fmt.Sprintf("fp-agg-%d", idx),
+			"batch_id":         "batch-agg-1",
+			"batch_label":      "AggBatch",
+		}, adminCookies)
+		if bInit.Code != http.StatusCreated {
+			t.Fatalf("batch init %s failed: %d %s", fname, bInit.Code, bInit.Body.String())
+		}
+		var bi struct {
+			Data struct {
+				UploadID string `json:"upload_id"`
+			} `json:"data"`
+		}
+		_ = json.Unmarshal(bInit.Body.Bytes(), &bi)
+		data := []byte("1234")
+		creq := httptest.NewRequest("PUT", fmt.Sprintf("/api/uploads/%s/chunks/0", bi.Data.UploadID), bytes.NewReader(data))
+		creq.Header.Set("X-Chunk-SHA256", shaHex(data))
+		for _, c := range adminCookies {
+			creq.AddCookie(c)
+		}
+		crec := httptest.NewRecorder()
+		h.ServeHTTP(crec, creq)
+		if crec.Code != http.StatusOK {
+			t.Fatalf("batch chunk %s failed: %d", fname, crec.Code)
+		}
+		comp := doJSON(t, h, "POST", fmt.Sprintf("/api/uploads/%s/complete", bi.Data.UploadID), nil, adminCookies)
+		if comp.Code != http.StatusCreated {
+			t.Fatalf("batch complete %s failed: %d %s", fname, comp.Code, comp.Body.String())
+		}
+		var compResp struct {
+			Data struct {
+				ID string `json:"id"`
+			} `json:"data"`
+		}
+		_ = json.Unmarshal(comp.Body.Bytes(), &compResp)
+		uploadedFileIDs = append(uploadedFileIDs, compResp.Data.ID)
+	}
+
+	aggAudit := doJSON(t, h, "GET", "/api/admin/audit-logs?q=AggBatch&action=upload_batch", nil, adminCookies)
+	if aggAudit.Code != http.StatusOK {
+		t.Fatalf("query agg audit failed: %d", aggAudit.Code)
+	}
+	var aggResp struct {
+		Data struct {
+			Total int                    `json:"total"`
+			Items []handler.AuditLogView `json:"items"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(aggAudit.Body.Bytes(), &aggResp)
+	if aggResp.Data.Total != 1 || len(aggResp.Data.Items) != 1 || !strings.Contains(aggResp.Data.Items[0].Detail, "共 2 个文件") || aggResp.Data.Items[0].ItemCount != 2 {
+		t.Fatalf("expected 1 aggregated upload_batch log with '共 2 个文件' and item_count=2, got total=%d items=%+v", aggResp.Data.Total, aggResp.Data.Items)
+	}
+
+	// Batch-delete the 2 uploaded files and verify full item tracking + keyword search across audit_log_items
+	bDel := doJSON(t, h, "POST", "/api/files/batch-delete", map[string]any{
+		"file_ids": uploadedFileIDs,
+	}, adminCookies)
+	if bDel.Code != http.StatusOK {
+		t.Fatalf("batch delete failed: %d %s", bDel.Code, bDel.Body.String())
+	}
+	delAudit := doJSON(t, h, "GET", "/api/admin/audit-logs?action=batch_delete&q=b.txt", nil, adminCookies)
+	if delAudit.Code != http.StatusOK {
+		t.Fatalf("query batch_delete audit failed: %d", delAudit.Code)
+	}
+	var delAuditResp struct {
+		Data struct {
+			Total int                    `json:"total"`
+			Items []handler.AuditLogView `json:"items"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(delAudit.Body.Bytes(), &delAuditResp)
+	if delAuditResp.Data.Total != 1 || len(delAuditResp.Data.Items) != 1 || delAuditResp.Data.Items[0].ItemCount != 2 {
+		t.Fatalf("expected 1 batch_delete log matching 'b.txt' with item_count=2, got %+v", delAuditResp.Data)
+	}
+	delAuditID := delAuditResp.Data.Items[0].ID
+	delItemsRec := doJSON(t, h, "GET", fmt.Sprintf("/api/admin/audit-logs/%d/items?page=1&page_size=1", delAuditID), nil, adminCookies)
+	if delItemsRec.Code != http.StatusOK {
+		t.Fatalf("list audit items failed: %d %s", delItemsRec.Code, delItemsRec.Body.String())
+	}
+	var delItemsResp struct {
+		Data struct {
+			Total int `json:"total"`
+			Items []struct {
+				ItemType string `json:"item_type"`
+				ItemName string `json:"item_name"`
+				ItemPath string `json:"item_path"`
+			} `json:"items"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(delItemsRec.Body.Bytes(), &delItemsResp)
+	if delItemsResp.Data.Total != 2 || len(delItemsResp.Data.Items) != 1 || delItemsResp.Data.Items[0].ItemName != "a.txt" || delItemsResp.Data.Items[0].ItemPath != "公共共享 / AggBatch" {
+		t.Fatalf("unexpected audit log items response: %+v", delItemsResp.Data)
+	}
+	filterItemsRec := doJSON(t, h, "GET", fmt.Sprintf("/api/admin/audit-logs/%d/items?q=b.txt", delAuditID), nil, adminCookies)
+	var filterItemsResp struct {
+		Data struct {
+			Total int `json:"total"`
+			Items []struct {
+				ItemName string `json:"item_name"`
+			} `json:"items"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(filterItemsRec.Body.Bytes(), &filterItemsResp)
+	if filterItemsResp.Data.Total != 1 || len(filterItemsResp.Data.Items) != 1 || filterItemsResp.Data.Items[0].ItemName != "b.txt" {
+		t.Fatalf("expected filtered item b.txt, got %+v", filterItemsResp.Data)
+	}
+
+	// Verify CSV export of audit log items
+	itemsCsv := doJSON(t, h, "GET", fmt.Sprintf("/api/admin/audit-logs/%d/items/export?q=b.txt", delAuditID), nil, adminCookies)
+	if itemsCsv.Code != http.StatusOK || !strings.Contains(itemsCsv.Header().Get("Content-Type"), "text/csv") || !strings.Contains(itemsCsv.Body.String(), "b.txt") || strings.Contains(itemsCsv.Body.String(), "a.txt") {
+		t.Fatalf("unexpected items CSV export: code=%d ct=%s body=%s", itemsCsv.Code, itemsCsv.Header().Get("Content-Type"), itemsCsv.Body.String())
+	}
+
+	// 6. Atomic mixed batch delete (1 file + 1 subfolder) & folder_delete cascade audit items
+	mkFolder := doJSON(t, h, "POST", "/api/folders", map[string]any{
+		"name":        "TempSpace",
+		"description": "temp",
+		"visibility":  "private",
+	}, adminCookies)
+	if mkFolder.Code != http.StatusCreated {
+		t.Fatalf("create TempSpace failed: %d %s", mkFolder.Code, mkFolder.Body.String())
+	}
+	var tempFolderResp struct {
+		Data struct {
+			ID int64 `json:"id"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(mkFolder.Body.Bytes(), &tempFolderResp)
+	tempFolderID := tempFolderResp.Data.ID
+
+	uploadTiny := func(relPath, name string) string {
+		ui := doJSON(t, h, "POST", "/api/uploads/init", map[string]any{
+			"folder_id":        tempFolderID,
+			"relative_path":    relPath,
+			"original_name":    name,
+			"size_bytes":       0,
+			"file_fingerprint": relPath + ":" + name,
+		}, adminCookies)
+		var ur struct {
+			Data struct {
+				UploadID string `json:"upload_id"`
+			} `json:"data"`
+		}
+		_ = json.Unmarshal(ui.Body.Bytes(), &ur)
+		uc := doJSON(t, h, "POST", fmt.Sprintf("/api/uploads/%s/complete", ur.Data.UploadID), nil, adminCookies)
+		var cr struct {
+			Data struct {
+				ID string `json:"id"`
+			} `json:"data"`
+		}
+		_ = json.Unmarshal(uc.Body.Bytes(), &cr)
+		return cr.Data.ID
+	}
+
+	rootFileID := uploadTiny("", "root_mix.txt")
+	_ = uploadTiny("MixSub", "nested_mix.txt")
+	_ = uploadTiny("KeepForFolderDel", "cascade.txt")
+
+	tsList := doJSON(t, h, "GET", fmt.Sprintf("/api/subfolders?folder_id=%d", tempFolderID), nil, adminCookies)
+	var tsResp struct {
+		Data struct {
+			Subfolders []handler.SubfolderView `json:"subfolders"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(tsList.Body.Bytes(), &tsResp)
+	var mixSubID int64
+	for _, sf := range tsResp.Data.Subfolders {
+		if sf.Name == "MixSub" {
+			mixSubID = sf.ID
+		}
+	}
+	if mixSubID <= 0 {
+		t.Fatalf("MixSub not found: %+v", tsResp.Data.Subfolders)
+	}
+
+	mixDel := doJSON(t, h, "POST", "/api/files/batch-delete", map[string]any{
+		"file_ids":      []string{rootFileID},
+		"subfolder_ids": []int64{mixSubID},
+	}, adminCookies)
+	if mixDel.Code != http.StatusOK || !strings.Contains(mixDel.Body.String(), `"deleted_count":2`) {
+		t.Fatalf("expected mixed batch_delete count=2, got %d %s", mixDel.Code, mixDel.Body.String())
+	}
+	mixAudit := doJSON(t, h, "GET", "/api/admin/audit-logs?action=batch_delete&q=nested_mix.txt", nil, adminCookies)
+	if mixAudit.Code != http.StatusOK || !strings.Contains(mixAudit.Body.String(), `"item_count":3`) {
+		t.Fatalf("expected mixed batch_delete audit matching nested_mix.txt with item_count=3, got %d %s", mixAudit.Code, mixAudit.Body.String())
+	}
+
+	// Non-empty folder delete requires ?force=true and logs folder name + cascade items
+	noForce := doJSON(t, h, "DELETE", fmt.Sprintf("/api/folders/%d", tempFolderID), nil, adminCookies)
+	if noForce.Code != http.StatusConflict {
+		t.Fatalf("expected 409 without force=true, got %d", noForce.Code)
+	}
+	withForce := doJSON(t, h, "DELETE", fmt.Sprintf("/api/folders/%d?force=true", tempFolderID), nil, adminCookies)
+	if withForce.Code != http.StatusOK {
+		t.Fatalf("force delete folder failed: %d %s", withForce.Code, withForce.Body.String())
+	}
+	fDelAudit := doJSON(t, h, "GET", "/api/admin/audit-logs?action=folder_delete&q=cascade.txt", nil, adminCookies)
+	var fDelResp struct {
+		Data struct {
+			Total int                    `json:"total"`
+			Items []handler.AuditLogView `json:"items"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(fDelAudit.Body.Bytes(), &fDelResp)
+	if fDelResp.Data.Total != 1 || len(fDelResp.Data.Items) != 1 || fDelResp.Data.Items[0].TargetName != "TempSpace" || fDelResp.Data.Items[0].ItemCount != 2 {
+		t.Fatalf("expected folder_delete audit for TempSpace with item_count=2, got %+v", fDelResp.Data)
+	}
+
+	// Export filtered audit logs CSV & test future start_time filter returns 0
+	csvExport := doJSON(t, h, "GET", "/api/admin/audit-logs/export?action=folder_delete", nil, adminCookies)
+	if csvExport.Code != http.StatusOK || !strings.Contains(csvExport.Body.String(), "TempSpace") || !strings.Contains(csvExport.Body.String(), "删除目录空间") {
+		t.Fatalf("unexpected audit export csv: %d %s", csvExport.Code, csvExport.Body.String())
+	}
+	futureFilter := doJSON(t, h, "GET", "/api/admin/audit-logs?start_time=4102444800", nil, adminCookies)
+	if futureFilter.Code != http.StatusOK || !strings.Contains(futureFilter.Body.String(), `"total":0`) {
+		t.Fatalf("expected future start_time filter to return 0 rows, got %d %s", futureFilter.Code, futureFilter.Body.String())
 	}
 }
 

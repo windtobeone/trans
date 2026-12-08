@@ -62,6 +62,9 @@ func NewRouter(app *handler.App) http.Handler {
 	mux.HandleFunc("PUT /api/admin/security/policy", middleware.RequireAdmin(app.UpdateSecurityPolicy))
 	mux.HandleFunc("POST /api/admin/security/unlock", middleware.RequireAdmin(app.UnlockSecurity))
 	mux.HandleFunc("GET /api/admin/audit-logs", middleware.RequireAdmin(app.ListAuditLogs))
+	mux.HandleFunc("GET /api/admin/audit-logs/export", middleware.RequireAdmin(app.ExportAuditLogs))
+	mux.HandleFunc("GET /api/admin/audit-logs/{id}/items", middleware.RequireAdmin(app.ListAuditLogItems))
+	mux.HandleFunc("GET /api/admin/audit-logs/{id}/items/export", middleware.RequireAdmin(app.ExportAuditLogItems))
 
 	// API 404 fallback
 	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {

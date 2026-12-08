@@ -152,3 +152,55 @@ func resolveUniqueFilename(q sqlQuerier, folderID int64, subfolderID *int64, des
 	}
 	return "", errors.New("同名文件数量过多")
 }
+
+func joinLocationPath(folderName, subPath string) string {
+	if folderName == "" {
+		return subPath
+	}
+	if subPath == "" {
+		return folderName
+	}
+	return folderName + " / " + subPath
+}
+
+// locationResolver caches folder names and subfolder paths within a single request
+// so batch operations do not repeat identical path queries for hundreds of items.
+type locationResolver struct {
+	app         *App
+	folderNames map[int64]string
+	subPaths    map[int64]string
+}
+
+func (a *App) newLocationResolver() *locationResolver {
+	return &locationResolver{
+		app:         a,
+		folderNames: make(map[int64]string),
+		subPaths:    make(map[int64]string),
+	}
+}
+
+func (r *locationResolver) FolderName(folderID int64) string {
+	if name, ok := r.folderNames[folderID]; ok {
+		return name
+	}
+	var name string
+	_ = r.app.DB.QueryRow(`SELECT name FROM folders WHERE id = ?`, folderID).Scan(&name)
+	r.folderNames[folderID] = name
+	return name
+}
+
+func (r *locationResolver) SubfolderPath(subfolderID *int64) string {
+	if subfolderID == nil || *subfolderID <= 0 {
+		return ""
+	}
+	if sp, ok := r.subPaths[*subfolderID]; ok {
+		return sp
+	}
+	sp := r.app.buildSubfolderPathString(subfolderID)
+	r.subPaths[*subfolderID] = sp
+	return sp
+}
+
+func (r *locationResolver) Resolve(folderID int64, subfolderID *int64) string {
+	return joinLocationPath(r.FolderName(folderID), r.SubfolderPath(subfolderID))
+}

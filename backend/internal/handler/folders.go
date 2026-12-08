@@ -3,6 +3,7 @@ package handler
 import (
 	"database/sql"
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -208,26 +209,102 @@ func (a *App) DeleteFolder(w http.ResponseWriter, r *http.Request) {
 	}
 	force := r.URL.Query().Get("force") == "true"
 
-	var fileCount int
-	if err := a.DB.QueryRow(`SELECT COUNT(*) FROM files WHERE folder_id = ?`, id).Scan(&fileCount); err != nil {
-		middleware.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "检查目录文件失败")
+	var folderName string
+	err = a.DB.QueryRow(`SELECT name FROM folders WHERE id = ?`, id).Scan(&folderName)
+	if errors.Is(err, sql.ErrNoRows) {
+		middleware.WriteError(w, http.StatusNotFound, "NOT_FOUND", "目录不存在")
 		return
 	}
-	if fileCount > 0 && !force {
-		middleware.WriteError(w, http.StatusConflict, "FOLDER_NOT_EMPTY", "目录内仍有文件，请先清空文件或确认强制删除")
+	if err != nil {
+		middleware.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "查询目录失败")
 		return
 	}
 
+	var fileCount, subCount int
+	if err := a.DB.QueryRow(`
+		SELECT
+			(SELECT COUNT(*) FROM files WHERE folder_id = ?),
+			(SELECT COUNT(*) FROM subfolders WHERE root_folder_id = ?)
+	`, id, id).Scan(&fileCount, &subCount); err != nil {
+		middleware.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "检查目录内容失败")
+		return
+	}
+	if (fileCount > 0 || subCount > 0) && !force {
+		middleware.WriteError(w, http.StatusConflict, "FOLDER_NOT_EMPTY", "目录内仍有文件或子目录，请先清空或确认强制删除")
+		return
+	}
+
+	loc := a.newLocationResolver()
+	loc.folderNames[id] = folderName
+
+	var auditItems []auth.AuditLogItem
+	var totalBytes int64
+	var deletedSubCount int64
+	if sRows, err := a.DB.Query(`SELECT id, name, parent_id FROM subfolders WHERE root_folder_id = ? ORDER BY id ASC`, id); err == nil {
+		type subRec struct {
+			name   string
+			parent *int64
+		}
+		var subRecs []subRec
+		for sRows.Next() {
+			var sid int64
+			var sName string
+			var pNull sql.NullInt64
+			if sRows.Scan(&sid, &sName, &pNull) == nil {
+				var pPtr *int64
+				if pNull.Valid {
+					v := pNull.Int64
+					pPtr = &v
+				}
+				subRecs = append(subRecs, subRec{name: sName, parent: pPtr})
+			}
+		}
+		_ = sRows.Close()
+		for _, sr := range subRecs {
+			auditItems = append(auditItems, auth.AuditLogItem{
+				ItemType: "subfolder",
+				ItemName: sr.name,
+				ItemPath: loc.Resolve(id, sr.parent),
+			})
+			deletedSubCount++
+		}
+	}
+
 	var keys []string
-	rows, err := a.DB.Query(`SELECT storage_key FROM files WHERE folder_id = ?`, id)
-	if err == nil {
+	var deletedFileCount int64
+	if rows, err := a.DB.Query(`SELECT original_name, subfolder_id, size_bytes, storage_key FROM files WHERE folder_id = ? ORDER BY id ASC`, id); err == nil {
+		type fileRec struct {
+			name  string
+			subID *int64
+			size  int64
+			key   string
+		}
+		var fileRecs []fileRec
 		for rows.Next() {
-			var k string
-			if rows.Scan(&k) == nil {
-				keys = append(keys, k)
+			var origName, k string
+			var sz int64
+			var sNull sql.NullInt64
+			if rows.Scan(&origName, &sNull, &sz, &k) == nil {
+				var sPtr *int64
+				if sNull.Valid {
+					v := sNull.Int64
+					sPtr = &v
+				}
+				fileRecs = append(fileRecs, fileRec{name: origName, subID: sPtr, size: sz, key: k})
 			}
 		}
 		_ = rows.Close()
+		for _, fr := range fileRecs {
+			keys = append(keys, fr.key)
+			auditItems = append(auditItems, auth.AuditLogItem{
+				ItemType:  "file",
+				ItemName:  fr.name,
+				ItemPath:  loc.Resolve(id, fr.subID),
+				SizeBytes: fr.size,
+			})
+			deletedFileCount++
+			totalBytes += fr.size
+		}
 	}
 
 	var tmpPaths []string
@@ -259,6 +336,10 @@ func (a *App) DeleteFolder(w http.ResponseWriter, r *http.Request) {
 		a.Storage.RemoveTempFile(p)
 	}
 
-	auth.RecordAudit(a.DB, &u.ID, u.Username, "folder_delete", "folder", strconv.FormatInt(id, 10), "", "", clientIP(r), "success")
+	detailSummary := "空目录空间"
+	if deletedFileCount > 0 || deletedSubCount > 0 {
+		detailSummary = fmt.Sprintf("共 %d 个文件 · %d 个子目录 · %s", deletedFileCount, deletedSubCount, auth.FormatHumanBytes(totalBytes))
+	}
+	auth.RecordAuditWithItems(a.DB, &u.ID, u.Username, "folder_delete", "folder", strconv.FormatInt(id, 10), folderName, detailSummary, clientIP(r), "success", auditItems)
 	middleware.WriteJSON(w, http.StatusOK, map[string]any{"deleted": true})
 }

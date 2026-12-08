@@ -2071,13 +2071,12 @@ function confirmBatchDelete() {
 async function executeDelete() {
   deleting.value = true
   try {
-    if (deleteFileIds.value.length === 1) {
+    if (deleteFileIds.value.length === 1 && deleteSubfolderIds.value.length === 0) {
       await api.deleteFile(deleteFileIds.value[0])
-    } else if (deleteFileIds.value.length > 1) {
-      await api.batchDeleteFiles(deleteFileIds.value)
-    }
-    for (const sid of deleteSubfolderIds.value) {
-      await api.deleteSubfolder(sid)
+    } else if (deleteFileIds.value.length === 0 && deleteSubfolderIds.value.length === 1) {
+      await api.deleteSubfolder(deleteSubfolderIds.value[0])
+    } else if (deleteFileIds.value.length > 0 || deleteSubfolderIds.value.length > 0) {
+      await api.batchDeleteFiles(deleteFileIds.value, deleteSubfolderIds.value)
     }
     deleteModalOpen.value = false
     emit('refresh-folders')

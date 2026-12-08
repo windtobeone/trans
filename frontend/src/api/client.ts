@@ -138,11 +138,28 @@ export interface AuditLogView {
   detail: string
   ip_addr: string
   status: 'success' | 'failed' | 'blocked'
+  item_count: number
   created_at: number
 }
 
 export interface AuditLogListResponse {
   items: AuditLogView[]
+  total: number
+  page: number
+  page_size: number
+}
+
+export interface AuditLogItemView {
+  id: number
+  item_type: 'file' | 'subfolder' | string
+  item_name: string
+  item_path: string
+  size_bytes: number
+}
+
+export interface AuditLogItemsResponse {
+  audit: AuditLogView
+  items: AuditLogItemView[]
   total: number
   page: number
   page_size: number
@@ -335,11 +352,11 @@ export const api = {
   deleteFile: (id: string) =>
     request<{ deleted: boolean }>(`/api/files/${id}`, { method: 'DELETE' }),
 
-  batchDeleteFiles: (file_ids: string[]) =>
+  batchDeleteFiles: (file_ids: string[], subfolder_ids: number[] = []) =>
     request<{ deleted_count: number }>('/api/files/batch-delete', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ file_ids }),
+      body: JSON.stringify({ file_ids, subfolder_ids }),
     }),
 
   downloadUrl: (id: string) => `/api/files/${id}/download`,
@@ -378,6 +395,8 @@ export const api = {
     original_name: string
     size_bytes: number
     file_fingerprint: string
+    batch_id?: string
+    batch_label?: string
   }) =>
     request<InitUploadResponse>('/api/uploads/init', {
       method: 'POST',
@@ -523,13 +542,63 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  listAuditLogs: (params: { q?: string; action?: string; status?: string; page?: number; page_size?: number }) => {
-    const qs = new URLSearchParams()
-    if (params.q?.trim()) qs.set('q', params.q.trim())
-    if (params.action) qs.set('action', params.action)
-    if (params.status) qs.set('status', params.status)
+  listAuditLogs: (params: {
+    q?: string
+    action?: string
+    status?: string
+    start_time?: number | null
+    end_time?: number | null
+    page?: number
+    page_size?: number
+  }) => {
+    const qs = buildAuditFilterQS(params)
     if (params.page) qs.set('page', String(params.page))
     if (params.page_size) qs.set('page_size', String(params.page_size))
     return request<AuditLogListResponse>(`/api/admin/audit-logs?${qs.toString()}`)
   },
+
+  auditLogsExportUrl: (params: {
+    q?: string
+    action?: string
+    status?: string
+    start_time?: number | null
+    end_time?: number | null
+  }) => {
+    const qs = buildAuditFilterQS(params).toString()
+    return qs ? `/api/admin/audit-logs/export?${qs}` : '/api/admin/audit-logs/export'
+  },
+
+  listAuditLogItems: (
+    auditId: number,
+    params: { q?: string; page?: number; page_size?: number } = {},
+  ) => {
+    const qs = new URLSearchParams()
+    if (params.q?.trim()) qs.set('q', params.q.trim())
+    if (params.page) qs.set('page', String(params.page))
+    if (params.page_size) qs.set('page_size', String(params.page_size))
+    return request<AuditLogItemsResponse>(`/api/admin/audit-logs/${auditId}/items?${qs.toString()}`)
+  },
+
+  auditLogItemsExportUrl: (auditId: number, q?: string) => {
+    const qs = new URLSearchParams()
+    if (q?.trim()) qs.set('q', q.trim())
+    const s = qs.toString()
+    return s ? `/api/admin/audit-logs/${auditId}/items/export?${s}` : `/api/admin/audit-logs/${auditId}/items/export`
+  },
+}
+
+function buildAuditFilterQS(params: {
+  q?: string
+  action?: string
+  status?: string
+  start_time?: number | null
+  end_time?: number | null
+}): URLSearchParams {
+  const qs = new URLSearchParams()
+  if (params.q?.trim()) qs.set('q', params.q.trim())
+  if (params.action) qs.set('action', params.action)
+  if (params.status) qs.set('status', params.status)
+  if (params.start_time != null) qs.set('start_time', String(params.start_time))
+  if (params.end_time != null) qs.set('end_time', String(params.end_time))
+  return qs
 }

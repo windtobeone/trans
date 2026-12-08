@@ -25,6 +25,8 @@ type initUploadReq struct {
 	OriginalName    string `json:"original_name"`
 	SizeBytes       int64  `json:"size_bytes"`
 	FileFingerprint string `json:"file_fingerprint"`
+	BatchID         string `json:"batch_id"`
+	BatchLabel      string `json:"batch_label"`
 }
 
 // ActiveUploadView describes an in-progress resumable upload session.
@@ -119,6 +121,14 @@ func (a *App) InitUpload(w http.ResponseWriter, r *http.Request) {
 	if fp == "" || len(fp) > 128 {
 		middleware.WriteError(w, http.StatusBadRequest, "INVALID_FINGERPRINT", "文件指纹无效")
 		return
+	}
+	batchID := strings.TrimSpace(req.BatchID)
+	if len(batchID) > 64 {
+		batchID = batchID[:64]
+	}
+	batchLabel := strings.TrimSpace(req.BatchLabel)
+	if len([]rune(batchLabel)) > 120 {
+		batchLabel = string([]rune(batchLabel)[:120])
 	}
 
 	var baseSubID *int64
@@ -246,9 +256,9 @@ func (a *App) InitUpload(w http.ResponseWriter, r *http.Request) {
 		subArg = *targetSubID
 	}
 	_, err = a.DB.Exec(`
-		INSERT INTO upload_sessions (id, folder_id, subfolder_id, user_id, original_name, size_bytes, chunk_size, total_chunks, file_fingerprint, temp_path, status, created_at, updated_at, expires_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'uploading', ?, ?, ?)
-	`, uploadID, req.FolderID, subArg, u.ID, resolvedName, req.SizeBytes, chunkSize, totalChunks, fp, tmpRel, now, now, newExpiry)
+		INSERT INTO upload_sessions (id, folder_id, subfolder_id, user_id, original_name, size_bytes, chunk_size, total_chunks, file_fingerprint, temp_path, batch_id, batch_label, status, created_at, updated_at, expires_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'uploading', ?, ?, ?)
+	`, uploadID, req.FolderID, subArg, u.ID, resolvedName, req.SizeBytes, chunkSize, totalChunks, fp, tmpRel, batchID, batchLabel, now, now, newExpiry)
 	if err != nil {
 		a.Storage.RemoveTempFile(tmpRel)
 		middleware.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "创建上传会话失败")
@@ -406,11 +416,11 @@ func (a *App) CompleteUpload(w http.ResponseWriter, r *http.Request) {
 	var ownerID, folderID, sizeBytes int64
 	var subNull sql.NullInt64
 	var totalChunks int
-	var origName, tmpRel, status string
+	var origName, tmpRel, batchID, batchLabel, status string
 	err := a.DB.QueryRow(`
-		SELECT user_id, folder_id, subfolder_id, original_name, size_bytes, total_chunks, temp_path, status
+		SELECT user_id, folder_id, subfolder_id, original_name, size_bytes, total_chunks, temp_path, batch_id, batch_label, status
 		FROM upload_sessions WHERE id = ?
-	`, uploadID).Scan(&ownerID, &folderID, &subNull, &origName, &sizeBytes, &totalChunks, &tmpRel, &status)
+	`, uploadID).Scan(&ownerID, &folderID, &subNull, &origName, &sizeBytes, &totalChunks, &tmpRel, &batchID, &batchLabel, &status)
 	if errors.Is(err, sql.ErrNoRows) {
 		middleware.WriteError(w, http.StatusNotFound, "NOT_FOUND", "上传会话不存在")
 		return
@@ -519,7 +529,12 @@ func (a *App) CompleteUpload(w http.ResponseWriter, r *http.Request) {
 	var folderName, folderVis string
 	_ = a.DB.QueryRow(`SELECT name, visibility FROM folders WHERE id = ?`, folderID).Scan(&folderName, &folderVis)
 	subPath := a.buildSubfolderPathString(subIDPtr)
-	auth.RecordAudit(a.DB, &u.ID, u.Username, "upload_complete", "file", fileID, finalName, folderName, clientIP(r), "success")
+	itemPath := joinLocationPath(folderName, subPath)
+	if batchID != "" {
+		auth.RecordBatchUploadAudit(a.DB, u.ID, u.Username, batchID, batchLabel, folderName, finalName, itemPath, sizeBytes, clientIP(r))
+	} else {
+		auth.RecordAudit(a.DB, &u.ID, u.Username, "upload_complete", "file", fileID, finalName, folderName, clientIP(r), "success")
+	}
 
 	middleware.WriteJSON(w, http.StatusCreated, FileView{
 		ID:               fileID,

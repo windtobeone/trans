@@ -134,11 +134,12 @@ PRAGMA busy_timeout = 5000;
 4. `subfolders`: `id`, `root_folder_id` (FK `folders`), `parent_id` (FK `subfolders`, 可空), `name`, `created_by`, `created_at`, `updated_at`（空间内多级子目录，继承 `root_folder_id` 权限，同一父目录下名称不区分大小写唯一）
 5. `folder_permissions`: `(user_id, folder_id)` PK, `can_download`, `can_upload`, `can_delete`
 6. `files`: `id` (UUID PK), `folder_id` (FK `folders`), `subfolder_id` (FK `subfolders`, 可空), `original_name`, `storage_key` (UNIQUE), `size_bytes`, `mime_type`, `sha256`, `integrity_status` (`verified_chunks` | `verified_full`), `uploaded_by`, `uploaded_by_name`, `created_at`
-7. `upload_sessions`: `id` (UUID PK), `folder_id` (FK `folders`), `subfolder_id` (FK `subfolders`, 可空), `user_id` (FK), `original_name`, `size_bytes`, `chunk_size`, `total_chunks`, `file_fingerprint`, `temp_path`, `status` (`uploading` | `completing` | `completed` | `expired`), `created_at`, `updated_at`, `expires_at`
+7. `upload_sessions`: `id` (UUID PK), `folder_id` (FK `folders`), `subfolder_id` (FK `subfolders`, 可空), `user_id` (FK), `original_name`, `size_bytes`, `chunk_size`, `total_chunks`, `file_fingerprint`, `temp_path`, `batch_id`, `batch_label`, `status` (`uploading` | `completing` | `completed` | `expired`), `created_at`, `updated_at`, `expires_at`
 8. `upload_chunks`: `(upload_id, chunk_index)` PK, `size_bytes`, `sha256`, `created_at`
 9. `system_settings`: `key` (TEXT PK), `value` (JSON), `updated_at`（存储 `password_policy`、`brute_force_policy`）
 10. `login_attempts`: `(kind, target_key)` PK (`kind` = `'ip'` | `'account'`), `fail_count`, `lock_level`, `first_fail_at`, `last_fail_at`, `locked_until`, `last_ip`（持久化双维度防爆破计数与递增冷却状态）
-11. `audit_logs`: `id`, `actor_id`, `actor_name`, `action`, `target_type`, `target_id`, `target_name`, `detail`, `ip_addr`, `status` (`success` | `failed` | `blocked`), `created_at`
+11. `audit_logs`: `id`, `actor_id`, `actor_name`, `action`, `target_type`, `target_id`, `target_name`, `detail`, `ip_addr`, `status` (`success` | `failed` | `blocked`), `batch_id`, `batch_file_count`, `batch_total_bytes`, `created_at`
+12. `audit_log_items`: `id`, `audit_id` (FK `audit_logs` `ON DELETE CASCADE`), `item_type` (`file` | `subfolder`), `item_name`, `item_path`, `size_bytes`（为批量操作保留全量不可截断的文件/目录清单，主列表保持单行摘要、弹窗按需分页查询并支持外层检索联动命中）
 
 核心索引：
 - `idx_subfolders_root_top ON subfolders(root_folder_id, name COLLATE NOCASE) WHERE parent_id IS NULL`
@@ -150,6 +151,8 @@ PRAGMA busy_timeout = 5000;
 - `idx_files_name ON files(original_name COLLATE NOCASE)`
 - `idx_upload_resume ON upload_sessions(user_id, folder_id, subfolder_id, file_fingerprint, status)`
 - `idx_audit_created ON audit_logs(created_at DESC)`
+- `idx_audit_batch ON audit_logs(actor_id, batch_id) WHERE batch_id != ''`（支持文件夹/批量上传原地聚合为单条审计记录）
+- `idx_audit_items_audit ON audit_log_items(audit_id, id)` 与 `idx_audit_items_name ON audit_log_items(item_name COLLATE NOCASE)`
 
 默认初始化数据（仅当表为空时创建）：
 - 超级管理员：用户名 `TRANS_ADMIN_USER`（默认 `admin`），密码 `TRANS_ADMIN_PASSWORD`（默认读取环境变量；若未配置则生成随机密码并打印到启动日志）
@@ -178,12 +181,12 @@ PRAGMA busy_timeout = 5000;
 | `GET /api/folders` | 公开（按身份过滤） | 返回当前用户可见的顶级目录空间列表，含当前用户对每个空间的有效权限 `{can_download, can_upload, can_delete}` 与全树文件计数/占用大小 |
 | `POST /api/folders` | `super_admin` | 创建顶级目录空间 `{name, description, visibility}` |
 | `PATCH /api/folders/{id}` | `super_admin` | 修改顶级目录名、描述或切换 `public`/`private` |
-| `DELETE /api/folders/{id}` | `super_admin` | 删除空目录（或带 `?force=true` 级联删除空间及其所有子目录、文件与物理文件） |
+| `DELETE /api/folders/{id}` | `super_admin` | 删除空目录（或带 `?force=true` 级联删除空间及其所有子目录、文件与物理文件），记录空间名称并将连带删除的文件与子目录全量写入 `audit_log_items` |
 | `GET /api/subfolders` | 对应空间可见 | 查询参数 `folder_id`（必填）与 `parent_id`（可选）；返回 `{subfolders, breadcrumbs}` |
 | `POST /api/subfolders` | 对应空间 `can_upload` | 创建子目录 `{folder_id, parent_id?, name}` |
 | `POST /api/subfolders/ensure` | 对应空间 `can_upload` | 幂等按相对路径创建子目录 `{folder_id, parent_id?, relative_path}`（用于拖拽空文件夹建树） |
 | `PATCH /api/subfolders/{id}` | 源空间 `can_delete`（跨空间移动还需目标空间 `can_upload`） | 重命名或移动子目录 `{name?, target_folder_id?, target_parent_id?}`（禁止移入自身或后代子目录） |
-| `DELETE /api/subfolders/{id}` | 对应空间 `can_delete` | 递归删除子目录及其内部全部后代子目录、文件记录与物理文件 |
+| `DELETE /api/subfolders/{id}` | 对应空间 `can_delete` | 递归删除子目录及其内部全部后代子目录、文件记录与物理文件，并将整棵子树明细写入 `audit_log_items` |
 
 ### 5.4 文件查询、下载、整理与删除（`/api/files`）
 | 方法与路径 | 权限 | 说明 |
@@ -194,16 +197,16 @@ PRAGMA busy_timeout = 5000;
 | `PATCH /api/files/{id}` | 源空间 `can_delete`（移动还需目标空间 `can_upload`） | 重命名或移动单个文件 `{original_name?, folder_id?, subfolder_id?}`；仅更新数据库元数据与 MIME 类型，物理 UUID 文件零拷贝 |
 | `POST /api/files/batch-move` | 所有源文件 `can_delete` + 目标空间 `can_upload` | 请求 `{file_ids?: string[], subfolder_ids?: number[], target_folder_id: number, target_subfolder_id?: number}`，事务校验后批量移动 |
 | `DELETE /api/files/{id}` | 对应空间 `can_delete`（或 `super_admin`） | 删除数据库记录并移除物理文件 |
-| `POST /api/files/batch-delete` | 对应所有文件 `can_delete`（或 `super_admin`） | 请求 `{file_ids: string[]}`，事务校验权限后批量删除 |
+| `POST /api/files/batch-delete` | 对应所有文件/目录 `can_delete`（或 `super_admin`） | 请求 `{file_ids?: string[], subfolder_ids?: number[]}`，事务校验权限后原子批量删除文件与子目录树，并合并记录单条 `batch_delete` 审计日志与全量 `audit_log_items` 明细 |
 
 ### 5.5 断点续传与同名自动重命名（`/api/uploads`）
 | 方法与路径 | 权限 | 说明 |
 | :--- | :--- | :--- |
 | `GET /api/uploads/active` | 已登录（仅返回本人未完成任务，超管可传 `?all=true`） | 返回状态为 `uploading` 的任务及其已传分片数、进度，用于刷新/断电重启后引导恢复 |
-| `POST /api/uploads/init` | 对应空间 `can_upload` | 请求 `{folder_id, subfolder_id?, relative_path?, original_name, size_bytes, file_fingerprint}`；支持 `size_bytes >= 0`（含 0 字节文件）；按 `relative_path` 自动幂等创建子目录；若存在同名文件则自动重命名为 `name(1).ext`；返回 `{upload_id, original_name, folder_id, subfolder_id, chunk_size, total_chunks, uploaded_chunks, resumed}` |
+| `POST /api/uploads/init` | 对应空间 `can_upload` | 请求 `{folder_id, subfolder_id?, relative_path?, original_name, size_bytes, file_fingerprint, batch_id?, batch_label?}`；支持 `size_bytes >= 0`（含 0 字节文件）；按 `relative_path` 自动幂等创建子目录；若存在同名文件则自动重命名为 `name(1).ext`；返回 `{upload_id, original_name, folder_id, subfolder_id, chunk_size, total_chunks, uploaded_chunks, resumed}` |
 | `GET /api/uploads/{id}` | 任务所有者或超管 | 查询某任务的最新 `uploaded_chunks` 状态 |
 | `PUT /api/uploads/{id}/chunks/{index}` | 任务所有者 | 请求头含 `X-Chunk-SHA256`，请求体为原始二进制分片；服务端校验哈希 + `WriteAt` + `fsync` + 入库 |
-| `POST /api/uploads/{id}/complete` | 任务所有者 | 校验全部分片到齐（支持 0 字节文件直通完结），再次确认同名自动重命名，执行原子 `rename` 与入库，返回完整文件元数据 |
+| `POST /api/uploads/{id}/complete` | 任务所有者 | 校验全部分片到齐（支持 0 字节文件直通完结），再次确认同名自动重命名，执行原子 `rename` 与入库，返回完整文件元数据；若携带 `batch_id`（文件夹/批量上传）则将同一批次完结文件原地聚合更新为 1 条 `upload_batch` 审计摘要，避免数千文件刷屏 |
 | `DELETE /api/uploads/{id}` | 任务所有者或超管 | 取消上传并清理临时文件与分片记录 |
 
 ### 5.6 用户权限、安全策略、审计与系统治理（`/api/admin` & `/api/system`）
@@ -220,7 +223,10 @@ PRAGMA busy_timeout = 5000;
 | `GET /api/admin/security` | `super_admin` | 获取密码策略、防爆破配置（`ip_max_failures`、`account_max_failures`、`window_minutes`、`lock_minutes`）及当前受限/失败的 IP 与账号列表 |
 | `PUT /api/admin/security/policy` | `super_admin` | 更新动态密码复杂度策略与防爆破阈值 |
 | `POST /api/admin/security/unlock` | `super_admin` | 一键解除指定或全部 IP/账号的防爆破锁定 |
-| `GET /api/admin/audit-logs` | `super_admin` | 分页检索操作审计日志（支持 `q`、`action`、`status`、`page`、`page_size`） |
+| `GET /api/admin/audit-logs` | `super_admin` | 分页检索操作审计日志（支持 `q`、`action`、`status`、`start_time`、`end_time`、`page`、`page_size`；`q` 同时联动匹配 `audit_log_items` 中的批量文件名/路径，并在响应返回 `item_count`） |
+| `GET /api/admin/audit-logs/export` | `super_admin` | 按相同筛选条件导出 UTF-8 BOM CSV 审计日志报表 |
+| `GET /api/admin/audit-logs/{id}/items` | `super_admin` | 分页查看某条批量审计日志关联的完整文件/目录明细（支持 `q`、`page`、`page_size`） |
+| `GET /api/admin/audit-logs/{id}/items/export` | `super_admin` | 导出某条批量审计日志的完整/筛选后文件与目录明细 UTF-8 BOM CSV |
 
 ---
 
@@ -245,7 +251,7 @@ PRAGMA busy_timeout = 5000;
   - **克制提示与统一弹窗交互**：全局通知统一采用顶部居中（`top-center`）非堆叠轻提示（新提示自动替换旧提示），仅用于错误/拦截告警及剪贴板复制、密码修改、GC 释放容量、防爆破解锁等无直观视觉变更的反馈，避免在列表/目录已即时更新的操作上弹出冗余提示；全站所有危险删除确认（文件、子目录、用户、目录）均使用应用内 `<va-modal>`（全局启用 `allow-body-scroll` 防抖动并关闭弹窗过渡动画 `withoutTransitions: true` 与轻量化阴影，确保瞬开瞬关零光影卡顿），禁止调用浏览器原生 `window.confirm` / `alert`。
   - **工作区拖拽与文件夹上传队列**：进入拥有上传权限的具体目录或子目录时启用自适应深浅主题的工作区 Drag & Drop 覆盖层提示，支持「上传文件」与「上传文件夹」（`webkitdirectory`）及拖拽文件夹树（`webkitGetAsEntry` 递归解析并携带 `relative_path`）；上传状态由全局常驻 `useUploadManager` 托管，实施文件级并发排队（最多 3 个文件并发）与单分片指数退避重试（最多 3 次），在 `FileWorkspace` 文件列表顶部以置顶行内嵌展示上传进度（`大小` 列显示 `已传 / 总大小`，行内呈现速率、剩余时间、进度条、百分比与暂停/续传/取消操作；同名文件自动重命名后同步显示最终文件名；断点续传静默衔接，不弹出冗余提示并隐藏底层分片计数），完结后原地无缝切换为正式文件行；`TopNavbar` 同步提供极简全局传输状态胶囊，点击可一键跳转至对应上传目录。
   - **顶部导航栏、账户菜单与登录弹窗规范**：`TopNavbar` 在 HTTPS 环境下隐藏冗余的加密状态徽标（仅在非安全 HTTP 明文模式下展示 `HTTP 明文模式` 提示）；账户下拉菜单采用宽松卡片式布局，具备垂直安全间距（`offset`）、顶部账号身份与角色信息区、分割线及充足的菜单项内边距（`修改密码` / `退出登录`），点击菜单项后自动收起菜单；`LoginModal` 修改密码弹窗与 `AdminConsole` 新建/重置密码弹窗均实时读取 `password_policy` 并逐条展示实时校验打勾状态；`LoginModal` 登录与改密错误提示固定放置于底部左侧按钮旁空位（固定行高 `min-height` 与最多两行截断），确保输入错误时弹窗高度零抖动。
-  - **管理控制台单一导航与安全治理**：超级管理员的「用户与权限矩阵」「目录空间管理」「存储与分片治理」「安全策略」「锁定管理」「审计日志」统一由左侧 `SidebarNav`「管理控制台」分组直达切换（`锁定管理` 菜单支持显示实时锁定数提示徽标），`AdminConsole` 按需异步加载并直接渲染对应独立管理视图（不重复展示顶部的横幅与 Tab 切换条，避免多块堆叠拥挤与双层滚动）；其中 `安全策略` 采用上下卡片布局分别呈现密码复杂度与防爆破策略配置，`审计日志` 与 `锁定管理` 表格采用 `table-layout: fixed` 固定列宽、单行截断悬浮显示全文、固定高度容器及常驻占位分页栏（禁用行动画），确保切换筛选状态时列宽与页面高度零跳变。
+  - **管理控制台单一导航与安全治理**：超级管理员的「用户与权限矩阵」「目录空间管理」「存储与分片治理」「安全策略」「锁定管理」「审计日志」统一由左侧 `SidebarNav`「管理控制台」分组直达切换（`锁定管理` 菜单支持显示实时锁定数提示徽标），`AdminConsole` 按需异步加载并直接渲染对应独立管理视图（不重复展示顶部的横幅与 Tab 切换条，避免多块堆叠拥挤与双层滚动）；其中 `安全策略` 采用上下卡片布局分别呈现密码复杂度与防爆破策略配置，`审计日志` 与 `锁定管理` 表格采用 `table-layout: fixed` 固定列宽、单行截断悬浮显示全文、固定高度容器及常驻占位分页栏（禁用行动画），确保切换筛选状态时列宽与页面高度零跳变；审计栏支持关键词、操作类型、结果状态与时间范围筛选及 CSV 导出，涉及批量或级联删除（`batch_delete`、`batch_move`、`batch_download`、`upload_batch`、`folder_delete`、`subfolder_delete`）且关联明细条目（`item_count > 0`）的审计行支持点击「清单 (N)」在弹窗中分页检索或导出完整文件/目录清单。
 
 ---
 

@@ -329,19 +329,42 @@
           <div style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center;">
             <va-input
               v-model="auditQuery"
-              placeholder="搜索操作人 / 目标 / IP..."
+              placeholder="搜索文件名 / 操作人 / 目标 / IP..."
               clearable
-              style="width: 220px;"
+              style="width: 230px;"
               @keydown.enter="loadAuditLogs(1)"
             />
+            <select v-model="auditAction" class="trans-native-select" @change="loadAuditLogs(1)">
+              <option value="">全部类型</option>
+              <option v-for="[act, label] in auditActionOptions" :key="act" :value="act">{{ label }}</option>
+            </select>
             <select v-model="auditStatus" class="trans-native-select" @change="loadAuditLogs(1)">
               <option value="">全部状态</option>
               <option value="success">成功</option>
               <option value="failed">失败</option>
               <option value="blocked">已拦截</option>
             </select>
+            <select v-model="auditTimePreset" class="trans-native-select" @change="onAuditTimePresetChange">
+              <option value="all">全部时间</option>
+              <option value="today">今天</option>
+              <option value="7d">近 7 天</option>
+              <option value="30d">近 30 天</option>
+              <option value="custom">自定义时间</option>
+            </select>
             <va-button preset="secondary" size="small" @click="loadAuditLogs(1)">检索</va-button>
+            <va-button preset="secondary" size="small" @click="exportAuditLogsCsv">导出 CSV</va-button>
           </div>
+        </div>
+
+        <div
+          v-if="auditTimePreset === 'custom'"
+          style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; padding-top: 8px; border-top: 1px dashed var(--trans-border);"
+        >
+          <span style="font-size: 12px; color: var(--trans-text-secondary);">时间范围：</span>
+          <input v-model="auditCustomStart" type="datetime-local" class="trans-date-input" />
+          <span style="color: var(--trans-text-secondary);">至</span>
+          <input v-model="auditCustomEnd" type="datetime-local" class="trans-date-input" />
+          <va-button preset="secondary" size="small" @click="loadAuditLogs(1)">应用筛选</va-button>
         </div>
 
         <div class="trans-audit-table-wrap trans-fixed-table-wrap">
@@ -381,9 +404,22 @@
               </span>
             </template>
             <template #cell(detail)="{ rowData }">
-              <span class="trans-cell-ellipsis" style="font-size: 12px; color: var(--trans-text-secondary);" :title="rowData.detail || '-'">
-                {{ rowData.detail || '-' }}
-              </span>
+              <div style="display: flex; align-items: center; gap: 6px; min-width: 0;">
+                <span class="trans-cell-ellipsis" style="flex: 1; font-size: 12px; color: var(--trans-text-secondary);" :title="rowData.detail || '-'">
+                  {{ rowData.detail || '-' }}
+                </span>
+                <va-button
+                  v-if="rowData.item_count > 0"
+                  preset="plain"
+                  size="small"
+                  color="primary"
+                  :disabled="openingAuditId === rowData.id"
+                  style="flex-shrink: 0; padding: 0 2px;"
+                  @click="openAuditItemsModal(rowData)"
+                >
+                  清单({{ rowData.item_count }})
+                </va-button>
+              </div>
             </template>
           </va-data-table>
         </div>
@@ -517,6 +553,88 @@
         <va-button color="danger" :loading="confirmLoading" @click="executeAdminConfirm">确认删除</va-button>
       </div>
     </va-modal>
+
+    <!-- Audit Batch Items Detail Modal -->
+    <va-modal v-model="auditItemsModalOpen" hide-default-actions allow-body-scroll max-width="820px">
+      <div class="trans-audit-items-modal-body">
+        <div>
+          <h3 style="margin: 0; font-size: 17px;">
+            {{ formatAuditAction(auditItemsTarget?.action || '') }}清单（共 {{ auditItemsTarget?.item_count ?? auditItemsTotal }} 项）
+          </h3>
+          <p v-if="auditItemsTarget" style="margin: 4px 0 0; font-size: 12px; color: var(--trans-text-secondary);">
+            操作人：{{ auditItemsTarget.actor_name || '-' }} · 时间：{{ formatTime(auditItemsTarget.created_at) }} · IP：{{ auditItemsTarget.ip_addr || '-' }}
+          </p>
+        </div>
+
+        <div style="display: flex; gap: 8px; align-items: center;">
+          <va-input
+            v-model="auditItemsQuery"
+            placeholder="在当前清单内搜索文件名或路径..."
+            clearable
+            style="flex: 1;"
+            @keydown.enter="loadAuditItems(1)"
+          />
+          <va-button preset="secondary" size="small" @click="loadAuditItems(1)">筛选</va-button>
+        </div>
+
+        <div class="trans-audit-items-table-wrap">
+          <va-data-table
+            :items="auditItemsList"
+            :columns="auditItemColumns"
+            :loading="loadingAuditItems"
+            :animated="false"
+            :no-data-html="loadingAuditItems ? '' : '<div style=\'padding:36px 0;color:var(--trans-text-secondary);\'>无匹配明细记录</div>'"
+          >
+            <template #cell(item_type)="{ rowData }">
+              <va-chip size="small" outline :color="rowData.item_type === 'subfolder' ? 'warning' : 'primary'">
+                {{ rowData.item_type === 'subfolder' ? '子目录' : '文件' }}
+              </va-chip>
+            </template>
+            <template #cell(item_name)="{ rowData }">
+              <span class="trans-cell-ellipsis" style="font-weight: 500;" :title="rowData.item_name">{{ rowData.item_name }}</span>
+            </template>
+            <template #cell(item_path)="{ rowData }">
+              <span class="trans-cell-ellipsis" style="font-size: 12px; color: var(--trans-text-secondary);" :title="rowData.item_path || '-'">
+                {{ rowData.item_path || '-' }}
+              </span>
+            </template>
+            <template #cell(size_bytes)="{ rowData }">
+              <span class="tabular-nums" style="font-size: 12px; color: var(--trans-text-secondary);">
+                {{ rowData.item_type === 'subfolder' ? '-' : formatBytes(rowData.size_bytes) }}
+              </span>
+            </template>
+          </va-data-table>
+        </div>
+
+        <div class="trans-audit-items-footer">
+          <div style="display: flex; align-items: center; gap: 12px; flex-wrap: wrap;">
+            <span class="tabular-nums" style="font-size: 12px; color: var(--trans-text-secondary);">
+              匹配 {{ auditItemsTotal }} 条明细
+            </span>
+            <va-pagination
+              v-if="auditItemsTotal > auditItemsPageSize"
+              v-model="auditItemsPage"
+              :pages="Math.ceil(auditItemsTotal / auditItemsPageSize)"
+              :visible-pages="5"
+              buttons-preset="secondary"
+              color="primary"
+              @update:model-value="loadAuditItems($event)"
+            />
+          </div>
+          <div style="display: flex; gap: 8px; align-items: center;">
+            <va-button
+              preset="secondary"
+              size="small"
+              :disabled="auditItemsTotal === 0"
+              @click="exportAuditItemsCsv"
+            >
+              导出清单
+            </va-button>
+            <va-button preset="secondary" size="small" @click="auditItemsModalOpen = false">关闭</va-button>
+          </div>
+        </div>
+      </div>
+    </va-modal>
   </div>
 </template>
 
@@ -526,6 +644,7 @@ import { UserPlus, FolderPlus, Trash2, CheckCircle2, Circle } from 'lucide-vue-n
 import {
   api,
   type ActiveUploadView,
+  type AuditLogItemView,
   type AuditLogView,
   type BruteForcePolicy,
   type DiskUsage,
@@ -605,8 +724,23 @@ const auditTotal = ref(0)
 const auditPage = ref(1)
 const auditPageSize = 20
 const auditQuery = ref('')
+const auditAction = ref('')
 const auditStatus = ref('')
+const auditTimePreset = ref<'all' | 'today' | '7d' | '30d' | 'custom'>('all')
+const auditCustomStart = ref('')
+const auditCustomEnd = ref('')
 const loadingAudit = ref(false)
+
+const auditItemsModalOpen = ref(false)
+const auditItemsTarget = ref<AuditLogView | null>(null)
+const auditItemsList = ref<AuditLogItemView[]>([])
+const auditItemsTotal = ref(0)
+const auditItemsPage = ref(1)
+const auditItemsPageSize = 50
+const auditItemsQuery = ref('')
+const loadingAuditItems = ref(false)
+const openingAuditId = ref<number | null>(null)
+let auditItemsRequestSeq = 0
 
 const folderModalOpen = ref(false)
 const editingFolder = ref<FolderView | null>(null)
@@ -663,10 +797,17 @@ const auditColumns = [
   { key: 'created_at', label: '时间', width: '148px' },
   { key: 'actor_name', label: '操作人', width: '96px' },
   { key: 'action', label: '操作类型', width: '124px' },
-  { key: 'target_name', label: '操作对象', width: '220px' },
+  { key: 'target_name', label: '操作对象', width: '210px' },
   { key: 'status', label: '结果', width: '84px' },
   { key: 'ip_addr', label: '来源 IP', width: '132px' },
-  { key: 'detail', label: '备注', width: '200px' },
+  { key: 'detail', label: '备注', width: '240px' },
+]
+
+const auditItemColumns = [
+  { key: 'item_type', label: '类型', width: '76px' },
+  { key: 'item_name', label: '名称', width: '44%' },
+  { key: 'item_path', label: '目录 / 路径' },
+  { key: 'size_bytes', label: '大小', width: '92px', align: 'right' as const, thAlign: 'right' as const },
 ]
 
 async function loadUsers() {
@@ -959,13 +1100,47 @@ async function unlockAllAttempts() {
   }
 }
 
+function resolveAuditTimeBounds(): { start_time: number | null; end_time: number | null } {
+  const nowSec = Math.floor(Date.now() / 1000)
+  if (auditTimePreset.value === 'today') {
+    const d = new Date()
+    d.setHours(0, 0, 0, 0)
+    return { start_time: Math.floor(d.getTime() / 1000), end_time: null }
+  }
+  if (auditTimePreset.value === '7d') {
+    return { start_time: nowSec - 7 * 24 * 3600, end_time: null }
+  }
+  if (auditTimePreset.value === '30d') {
+    return { start_time: nowSec - 30 * 24 * 3600, end_time: null }
+  }
+  if (auditTimePreset.value === 'custom') {
+    const parseLocal = (val: string) => {
+      if (!val) return null
+      const ms = Date.parse(val)
+      return Number.isFinite(ms) ? Math.floor(ms / 1000) : null
+    }
+    return { start_time: parseLocal(auditCustomStart.value), end_time: parseLocal(auditCustomEnd.value) }
+  }
+  return { start_time: null, end_time: null }
+}
+
+function onAuditTimePresetChange() {
+  if (auditTimePreset.value !== 'custom') {
+    void loadAuditLogs(1)
+  }
+}
+
 async function loadAuditLogs(targetPage = auditPage.value) {
   loadingAudit.value = true
   auditPage.value = targetPage
+  const { start_time, end_time } = resolveAuditTimeBounds()
   try {
     const res = await api.listAuditLogs({
       q: auditQuery.value,
+      action: auditAction.value,
       status: auditStatus.value,
+      start_time,
+      end_time,
       page: auditPage.value,
       page_size: auditPageSize,
     })
@@ -978,6 +1153,86 @@ async function loadAuditLogs(targetPage = auditPage.value) {
   }
 }
 
+function triggerCsvDownload(url: string) {
+  const a = document.createElement('a')
+  a.href = url
+  a.style.display = 'none'
+  document.body.appendChild(a)
+  a.click()
+  document.body.removeChild(a)
+}
+
+function exportAuditLogsCsv() {
+  const { start_time, end_time } = resolveAuditTimeBounds()
+  const url = api.auditLogsExportUrl({
+    q: auditQuery.value,
+    action: auditAction.value,
+    status: auditStatus.value,
+    start_time,
+    end_time,
+  })
+  triggerCsvDownload(url)
+}
+
+function exportAuditItemsCsv() {
+  if (!auditItemsTarget.value) return
+  triggerCsvDownload(api.auditLogItemsExportUrl(auditItemsTarget.value.id, auditItemsQuery.value))
+}
+
+async function openAuditItemsModal(row: AuditLogView) {
+  if (openingAuditId.value === row.id) return
+  const reqSeq = ++auditItemsRequestSeq
+  openingAuditId.value = row.id
+  try {
+    const res = await api.listAuditLogItems(row.id, {
+      q: '',
+      page: 1,
+      page_size: auditItemsPageSize,
+    })
+    if (reqSeq !== auditItemsRequestSeq) return
+    auditItemsQuery.value = ''
+    auditItemsPage.value = 1
+    auditItemsTarget.value = res.audit
+    auditItemsList.value = res.items
+    auditItemsTotal.value = res.total
+    auditItemsModalOpen.value = true
+  } catch (err: any) {
+    if (reqSeq === auditItemsRequestSeq) {
+      emit('notify', err?.message || '加载审计清单失败', 'danger')
+    }
+  } finally {
+    if (reqSeq === auditItemsRequestSeq) {
+      openingAuditId.value = null
+    }
+  }
+}
+
+async function loadAuditItems(targetPage = auditItemsPage.value) {
+  if (!auditItemsTarget.value) return
+  const reqSeq = ++auditItemsRequestSeq
+  loadingAuditItems.value = true
+  auditItemsPage.value = targetPage
+  try {
+    const res = await api.listAuditLogItems(auditItemsTarget.value.id, {
+      q: auditItemsQuery.value,
+      page: auditItemsPage.value,
+      page_size: auditItemsPageSize,
+    })
+    if (reqSeq !== auditItemsRequestSeq) return
+    auditItemsTarget.value = res.audit
+    auditItemsList.value = res.items
+    auditItemsTotal.value = res.total
+  } catch (err: any) {
+    if (reqSeq === auditItemsRequestSeq) {
+      emit('notify', err?.message || '加载审计清单失败', 'danger')
+    }
+  } finally {
+    if (reqSeq === auditItemsRequestSeq) {
+      loadingAuditItems.value = false
+    }
+  }
+}
+
 const AUDIT_ACTION_LABELS: Record<string, string> = {
   login_success: '登录成功',
   login_failed: '登录失败',
@@ -985,6 +1240,7 @@ const AUDIT_ACTION_LABELS: Record<string, string> = {
   logout: '退出登录',
   password_changed: '修改密码',
   upload_complete: '上传完成',
+  upload_batch: '批量/文件夹上传',
   file_download: '下载文件',
   batch_download: '打包下载',
   file_update: '编辑/移动文件',
@@ -1003,6 +1259,8 @@ const AUDIT_ACTION_LABELS: Record<string, string> = {
   security_policy_update: '修改安全策略',
   security_unlock: '防爆破解锁',
 }
+
+const auditActionOptions = Object.entries(AUDIT_ACTION_LABELS)
 
 function formatAuditAction(action: string): string {
   return AUDIT_ACTION_LABELS[action] || action
@@ -1077,6 +1335,15 @@ onMounted(() => {
   color: var(--trans-text-primary);
   font-size: 13px;
 }
+.trans-date-input {
+  height: 30px;
+  padding: 0 8px;
+  border: 1px solid var(--trans-border);
+  border-radius: 6px;
+  background: var(--trans-bg-canvas);
+  color: var(--trans-text-primary);
+  font-size: 12px;
+}
 .trans-pw-rules {
   display: flex;
   flex-direction: column;
@@ -1124,6 +1391,37 @@ onMounted(() => {
   min-height: 36px;
   margin-top: auto;
   padding-top: 12px;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.trans-audit-items-modal-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  width: 100%;
+}
+.trans-audit-items-table-wrap {
+  height: min(400px, 56vh);
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-gutter: stable;
+  border: 1px solid var(--trans-border);
+  border-radius: 8px;
+}
+.trans-audit-items-table-wrap :deep(table) {
+  table-layout: fixed;
+  width: 100%;
+}
+.trans-audit-items-table-wrap :deep(.va-data-table__table-th),
+.trans-audit-items-table-wrap :deep(.va-data-table__table-td) {
+  overflow: hidden;
+  vertical-align: middle;
+}
+.trans-audit-items-footer {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  min-height: 36px;
   gap: 10px;
   flex-wrap: wrap;
 }

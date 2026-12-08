@@ -348,11 +348,12 @@ func (a *App) BatchDownload(w http.ResponseWriter, r *http.Request) {
 	type dlEntry struct {
 		name string
 		path string
+		size int64
 	}
 	var entries []dlEntry
 	usedNames := make(map[string]int)
 
-	addUniqueEntry := func(relZipPath, fullPath string) {
+	addUniqueEntry := func(relZipPath, fullPath string, size int64) {
 		relZipPath = strings.TrimLeft(relZipPath, "/")
 		if cnt := usedNames[strings.ToLower(relZipPath)]; cnt > 0 {
 			dir := filepath.Dir(relZipPath)
@@ -367,7 +368,7 @@ func (a *App) BatchDownload(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		usedNames[strings.ToLower(relZipPath)]++
-		entries = append(entries, dlEntry{name: relZipPath, path: fullPath})
+		entries = append(entries, dlEntry{name: relZipPath, path: fullPath, size: size})
 	}
 
 	for _, id := range fileIDs {
@@ -395,11 +396,12 @@ func (a *App) BatchDownload(w http.ResponseWriter, r *http.Request) {
 
 		safeName := storage.SanitizeFilename(origName)
 		fullPath := a.Storage.FileFullPath(storageKey)
-		if _, err := os.Stat(fullPath); err != nil {
+		info, err := os.Stat(fullPath)
+		if err != nil {
 			middleware.WriteError(w, http.StatusNotFound, "PHYSICAL_FILE_MISSING", "部分物理文件缺失")
 			return
 		}
-		addUniqueEntry(safeName, fullPath)
+		addUniqueEntry(safeName, fullPath, info.Size())
 	}
 
 	for _, sid := range subIDs {
@@ -441,8 +443,8 @@ func (a *App) BatchDownload(w http.ResponseWriter, r *http.Request) {
 					continue
 				}
 				fp := a.Storage.FileFullPath(sKey)
-				if _, err := os.Stat(fp); err == nil {
-					addUniqueEntry(prefix+"/"+storage.SanitizeFilename(oName), fp)
+				if info, err := os.Stat(fp); err == nil {
+					addUniqueEntry(prefix+"/"+storage.SanitizeFilename(oName), fp, info.Size())
 				}
 			}
 			_ = fRows.Close()
@@ -486,7 +488,24 @@ func (a *App) BatchDownload(w http.ResponseWriter, r *http.Request) {
 		uid = &u.ID
 		uname = u.Username
 	}
-	auth.RecordAudit(a.DB, uid, uname, "batch_download", "archive", "", fmt.Sprintf("%d 个文件", len(entries)), "", clientIP(r), "success")
+	auditItems := make([]auth.AuditLogItem, 0, len(entries))
+	var totalBytes int64
+	for _, ent := range entries {
+		dir := filepath.ToSlash(filepath.Dir(ent.name))
+		if dir == "." {
+			dir = ""
+		}
+		auditItems = append(auditItems, auth.AuditLogItem{
+			ItemType:  "file",
+			ItemName:  filepath.Base(ent.name),
+			ItemPath:  dir,
+			SizeBytes: ent.size,
+		})
+		totalBytes += ent.size
+	}
+	targetSummary := auth.FormatBatchTargetSummary(auditItems[0].ItemName, len(entries), "个文件")
+	detailSummary := fmt.Sprintf("共 %d 个文件 · %s", len(entries), auth.FormatHumanBytes(totalBytes))
+	auth.RecordAuditWithItems(a.DB, uid, uname, "batch_download", "archive", "", targetSummary, detailSummary, clientIP(r), "success", auditItems)
 
 	zipName := fmt.Sprintf("trans-files-%s.zip", time.Now().Format("20060102-150405"))
 	w.Header().Set("Content-Type", "application/zip")
@@ -566,25 +585,67 @@ func (a *App) DeleteFile(w http.ResponseWriter, r *http.Request) {
 	middleware.WriteJSON(w, http.StatusOK, map[string]any{"deleted": true})
 }
 
-// BatchDelete deletes multiple authorized files in one transaction.
+// BatchDelete deletes multiple authorized files and/or subfolders atomically in one transaction.
 func (a *App) BatchDelete(w http.ResponseWriter, r *http.Request) {
 	u := middleware.UserFromContext(r.Context())
 	var req fileIDsReq
-	if err := decodeJSON(r, &req); err != nil || len(req.FileIDs) == 0 {
-		middleware.WriteError(w, http.StatusBadRequest, "INVALID_REQUEST", "请提供至少一个文件 ID")
+	if err := decodeJSON(r, &req); err != nil || (len(req.FileIDs) == 0 && len(req.SubfolderIDs) == 0) {
+		middleware.WriteError(w, http.StatusBadRequest, "INVALID_REQUEST", "请提供至少一个文件或文件夹 ID")
 		return
 	}
 
-	type delTarget struct {
-		id         string
-		storageKey string
-	}
-	var targets []delTarget
+	loc := a.newLocationResolver()
+	var snap deleteSnapshot
+	seenFiles := make(map[string]struct{}, len(req.FileIDs))
+	seenSubs := make(map[int64]struct{}, len(req.SubfolderIDs))
+	var deleteSubIDs []int64
+	var deleteFileIDs []string
 
-	for _, id := range req.FileIDs {
-		var folderID int64
-		var storageKey string
-		err := a.DB.QueryRow(`SELECT folder_id, storage_key FROM files WHERE id = ?`, id).Scan(&folderID, &storageKey)
+	for _, sid := range req.SubfolderIDs {
+		if sid <= 0 {
+			continue
+		}
+		if _, dup := seenSubs[sid]; dup {
+			continue
+		}
+		var rootFolderID int64
+		err := a.DB.QueryRow(`SELECT root_folder_id FROM subfolders WHERE id = ?`, sid).Scan(&rootFolderID)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			middleware.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "查询文件夹失败")
+			return
+		}
+		visible, perm, err := auth.EffectiveFolderPerm(a.DB, u, rootFolderID)
+		if err != nil {
+			middleware.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "权限校验失败")
+			return
+		}
+		if !visible || !perm.CanDelete {
+			middleware.WriteError(w, http.StatusForbidden, "FORBIDDEN", "包含无权删除的文件夹")
+			return
+		}
+		if err := a.appendSubtreeDeleteSnapshot(&snap, rootFolderID, sid, loc, seenFiles, seenSubs); err != nil {
+			middleware.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "遍历文件夹内容失败")
+			return
+		}
+		deleteSubIDs = append(deleteSubIDs, sid)
+	}
+
+	for _, rawID := range req.FileIDs {
+		id := strings.TrimSpace(rawID)
+		if id == "" {
+			continue
+		}
+		if _, dup := seenFiles[id]; dup {
+			continue
+		}
+		var folderID, sizeBytes int64
+		var subNull sql.NullInt64
+		var origName, storageKey string
+		err := a.DB.QueryRow(`SELECT folder_id, subfolder_id, original_name, size_bytes, storage_key FROM files WHERE id = ?`, id).
+			Scan(&folderID, &subNull, &origName, &sizeBytes, &storageKey)
 		if errors.Is(err, sql.ErrNoRows) {
 			continue
 		}
@@ -601,7 +662,27 @@ func (a *App) BatchDelete(w http.ResponseWriter, r *http.Request) {
 			middleware.WriteError(w, http.StatusForbidden, "FORBIDDEN", "包含无权删除的文件")
 			return
 		}
-		targets = append(targets, delTarget{id: id, storageKey: storageKey})
+		var subPtr *int64
+		if subNull.Valid {
+			v := subNull.Int64
+			subPtr = &v
+		}
+		seenFiles[id] = struct{}{}
+		deleteFileIDs = append(deleteFileIDs, id)
+		snap.storageKeys = append(snap.storageKeys, storageKey)
+		snap.items = append(snap.items, auth.AuditLogItem{
+			ItemType:  "file",
+			ItemName:  origName,
+			ItemPath:  loc.Resolve(folderID, subPtr),
+			SizeBytes: sizeBytes,
+		})
+		snap.fileCount++
+		snap.totalBytes += sizeBytes
+	}
+
+	if len(deleteFileIDs) == 0 && len(deleteSubIDs) == 0 {
+		middleware.WriteJSON(w, http.StatusOK, map[string]any{"deleted_count": 0})
+		return
 	}
 
 	tx, err := a.DB.Begin()
@@ -611,9 +692,15 @@ func (a *App) BatchDelete(w http.ResponseWriter, r *http.Request) {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	for _, t := range targets {
-		if _, err := tx.Exec(`DELETE FROM files WHERE id = ?`, t.id); err != nil {
-			middleware.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "批量删除失败")
+	for _, id := range deleteFileIDs {
+		if _, err := tx.Exec(`DELETE FROM files WHERE id = ?`, id); err != nil {
+			middleware.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "批量删除文件失败")
+			return
+		}
+	}
+	for _, sid := range deleteSubIDs {
+		if _, err := tx.Exec(`DELETE FROM subfolders WHERE id = ?`, sid); err != nil {
+			middleware.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "批量删除文件夹失败")
 			return
 		}
 	}
@@ -622,11 +709,30 @@ func (a *App) BatchDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	for _, t := range targets {
-		a.Storage.RemoveFinalFile(t.storageKey)
+	for _, k := range snap.storageKeys {
+		a.Storage.RemoveFinalFile(k)
 	}
-	auth.RecordAudit(a.DB, &u.ID, u.Username, "batch_delete", "file", "", fmt.Sprintf("%d 个文件", len(targets)), "", clientIP(r), "success")
-	middleware.WriteJSON(w, http.StatusOK, map[string]any{"deleted_count": len(targets)})
+	for _, tp := range snap.tmpPaths {
+		a.Storage.RemoveTempFile(tp)
+	}
+
+	var firstItemName string
+	if len(snap.items) > 0 {
+		firstItemName = snap.items[0].ItemName
+	}
+	var targetSummary, detailSummary string
+	if len(deleteSubIDs) > 0 && len(deleteFileIDs) > 0 {
+		targetSummary = auth.FormatBatchTargetSummary(firstItemName, len(deleteFileIDs)+len(deleteSubIDs), "项")
+		detailSummary = fmt.Sprintf("共 %d 个文件 · %d 个子目录 · %s", snap.fileCount, snap.subCount, auth.FormatHumanBytes(snap.totalBytes))
+	} else if len(deleteSubIDs) > 0 {
+		targetSummary = auth.FormatBatchTargetSummary(firstItemName, len(deleteSubIDs), "个文件夹")
+		detailSummary = fmt.Sprintf("共 %d 个子目录 · %d 个文件 · %s", snap.subCount, snap.fileCount, auth.FormatHumanBytes(snap.totalBytes))
+	} else {
+		targetSummary = auth.FormatBatchTargetSummary(firstItemName, int(snap.fileCount), "个文件")
+		detailSummary = fmt.Sprintf("共 %d 个文件 · %s", snap.fileCount, auth.FormatHumanBytes(snap.totalBytes))
+	}
+	auth.RecordAuditWithItems(a.DB, &u.ID, u.Username, "batch_delete", "batch", "", targetSummary, detailSummary, clientIP(r), "success", snap.items)
+	middleware.WriteJSON(w, http.StatusOK, map[string]any{"deleted_count": len(deleteFileIDs) + len(deleteSubIDs)})
 }
 
 // UpdateFile renames and/or moves a single file without touching the physical UUID blob.
@@ -799,10 +905,13 @@ func (a *App) BatchMove(w http.ResponseWriter, r *http.Request) {
 		targetSubID = &v
 	}
 
+	loc := a.newLocationResolver()
 	seen := make(map[string]struct{}, len(req.FileIDs))
 	type moveFileEntry struct {
-		id   string
-		name string
+		id        string
+		name      string
+		srcPath   string
+		sizeBytes int64
 	}
 	var moveFiles []moveFileEntry
 	for _, rawID := range req.FileIDs {
@@ -815,10 +924,11 @@ func (a *App) BatchMove(w http.ResponseWriter, r *http.Request) {
 		}
 		seen[id] = struct{}{}
 
-		var srcFolderID int64
+		var srcFolderID, sizeBytes int64
 		var srcSubNull sql.NullInt64
 		var origName string
-		err := a.DB.QueryRow(`SELECT folder_id, subfolder_id, original_name FROM files WHERE id = ?`, id).Scan(&srcFolderID, &srcSubNull, &origName)
+		err := a.DB.QueryRow(`SELECT folder_id, subfolder_id, original_name, size_bytes FROM files WHERE id = ?`, id).
+			Scan(&srcFolderID, &srcSubNull, &origName, &sizeBytes)
 		if errors.Is(err, sql.ErrNoRows) {
 			middleware.WriteError(w, http.StatusNotFound, "NOT_FOUND", "部分文件不存在")
 			return
@@ -839,13 +949,25 @@ func (a *App) BatchMove(w http.ResponseWriter, r *http.Request) {
 		}
 		sameSub := (!srcSubNull.Valid && targetSubID == nil) || (srcSubNull.Valid && targetSubID != nil && srcSubNull.Int64 == *targetSubID)
 		if srcFolderID != req.TargetFolderID || !sameSub {
-			moveFiles = append(moveFiles, moveFileEntry{id: id, name: origName})
+			var srcSubPtr *int64
+			if srcSubNull.Valid {
+				v := srcSubNull.Int64
+				srcSubPtr = &v
+			}
+			moveFiles = append(moveFiles, moveFileEntry{
+				id:        id,
+				name:      origName,
+				srcPath:   loc.Resolve(srcFolderID, srcSubPtr),
+				sizeBytes: sizeBytes,
+			})
 		}
 	}
 
 	type moveSubEntry struct {
 		id         int64
 		srcRootID  int64
+		name       string
+		srcPath    string
 		descendant []int64
 	}
 	var moveSubs []moveSubEntry
@@ -861,7 +983,8 @@ func (a *App) BatchMove(w http.ResponseWriter, r *http.Request) {
 
 		var srcRootID int64
 		var srcParentNull sql.NullInt64
-		err := a.DB.QueryRow(`SELECT root_folder_id, parent_id FROM subfolders WHERE id = ?`, sid).Scan(&srcRootID, &srcParentNull)
+		var subName string
+		err := a.DB.QueryRow(`SELECT root_folder_id, parent_id, name FROM subfolders WHERE id = ?`, sid).Scan(&srcRootID, &srcParentNull, &subName)
 		if errors.Is(err, sql.ErrNoRows) {
 			middleware.WriteError(w, http.StatusNotFound, "SUBFOLDER_NOT_FOUND", "部分子文件夹不存在")
 			return
@@ -894,7 +1017,18 @@ func (a *App) BatchMove(w http.ResponseWriter, r *http.Request) {
 		}
 		sameParent := (!srcParentNull.Valid && targetSubID == nil) || (srcParentNull.Valid && targetSubID != nil && srcParentNull.Int64 == *targetSubID)
 		if srcRootID != req.TargetFolderID || !sameParent {
-			moveSubs = append(moveSubs, moveSubEntry{id: sid, srcRootID: srcRootID, descendant: desc})
+			var srcParentPtr *int64
+			if srcParentNull.Valid {
+				v := srcParentNull.Int64
+				srcParentPtr = &v
+			}
+			moveSubs = append(moveSubs, moveSubEntry{
+				id:         sid,
+				srcRootID:  srcRootID,
+				name:       subName,
+				srcPath:    loc.Resolve(srcRootID, srcParentPtr),
+				descendant: desc,
+			})
 		}
 	}
 
@@ -915,7 +1049,8 @@ func (a *App) BatchMove(w http.ResponseWriter, r *http.Request) {
 		targetSubArg = *targetSubID
 	}
 
-	for _, mf := range moveFiles {
+	movedFileNames := make([]string, len(moveFiles))
+	for i, mf := range moveFiles {
 		resolvedName, err := resolveUniqueFilename(tx, req.TargetFolderID, targetSubID, mf.name)
 		if err != nil {
 			middleware.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "处理目标文件名冲突失败")
@@ -928,6 +1063,7 @@ func (a *App) BatchMove(w http.ResponseWriter, r *http.Request) {
 			middleware.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "批量移动文件失败")
 			return
 		}
+		movedFileNames[i] = resolvedName
 	}
 
 	now := time.Now().Unix()
@@ -963,7 +1099,26 @@ func (a *App) BatchMove(w http.ResponseWriter, r *http.Request) {
 	}
 
 	totalMoved := len(moveFiles) + len(moveSubs)
-	auth.RecordAudit(a.DB, &u.ID, u.Username, "batch_move", "batch", "", fmt.Sprintf("%d 项", totalMoved), "", clientIP(r), "success")
+	targetLoc := loc.Resolve(req.TargetFolderID, targetSubID)
+	auditItems := make([]auth.AuditLogItem, 0, totalMoved)
+	for _, ms := range moveSubs {
+		auditItems = append(auditItems, auth.AuditLogItem{
+			ItemType: "subfolder",
+			ItemName: ms.name,
+			ItemPath: ms.srcPath + " → " + targetLoc,
+		})
+	}
+	for i, mf := range moveFiles {
+		auditItems = append(auditItems, auth.AuditLogItem{
+			ItemType:  "file",
+			ItemName:  movedFileNames[i],
+			ItemPath:  mf.srcPath + " → " + targetLoc,
+			SizeBytes: mf.sizeBytes,
+		})
+	}
+	targetSummary := auth.FormatBatchTargetSummary(auditItems[0].ItemName, totalMoved, "项")
+	detailSummary := fmt.Sprintf("共 %d 项 · 移至：%s", totalMoved, targetLoc)
+	auth.RecordAuditWithItems(a.DB, &u.ID, u.Username, "batch_move", "batch", "", targetSummary, detailSummary, clientIP(r), "success", auditItems)
 	middleware.WriteJSON(w, http.StatusOK, map[string]any{"moved_count": totalMoved})
 }
 

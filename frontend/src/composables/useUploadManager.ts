@@ -17,6 +17,8 @@ export interface UploadTask {
   folderId: number
   subfolderId: number | null
   relativePath: string
+  batchId: string
+  batchLabel: string
   folderName: string
   username: string
   fileName: string
@@ -177,6 +179,8 @@ async function runUploadTask(task: UploadTask) {
       original_name: file.name,
       size_bytes: file.size,
       file_fingerprint: fingerprint,
+      batch_id: task.batchId || undefined,
+      batch_label: task.batchLabel || undefined,
     })
     if (abortCtrl.signal.aborted) return
 
@@ -347,6 +351,27 @@ export function useUploadManager() {
     subfolderId: number | null = null,
     username = '当前用户',
   ) {
+    const isBatch = entries.length > 1 || entries.some((e) => Boolean(e.relativePath?.trim()))
+    let batchId = ''
+    let batchLabel = ''
+    if (isBatch && entries.length > 0) {
+      batchId = `b-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+      const topFolders = Array.from(
+        new Set(
+          entries
+            .map((e) => (e.relativePath || '').trim().split('/').filter(Boolean)[0] || '')
+            .filter(Boolean),
+        ),
+      )
+      if (topFolders.length === 1 && entries.every((e) => Boolean(e.relativePath?.trim()))) {
+        batchLabel = topFolders[0]
+      } else if (topFolders.length > 1) {
+        batchLabel = `${topFolders[0]} 等 ${topFolders.length} 个文件夹`
+      } else {
+        batchLabel = `批量上传 (${entries.length} 项)`
+      }
+    }
+
     for (const entry of entries) {
       const f = entry.file
       const relPath = (entry.relativePath || '').trim()
@@ -371,6 +396,8 @@ export function useUploadManager() {
         folderId,
         subfolderId,
         relativePath: relPath,
+        batchId,
+        batchLabel,
         folderName,
         username,
         fileName: f.name,
@@ -431,6 +458,8 @@ export function useUploadManager() {
               folderId: item.folder_id,
               subfolderId: null,
               relativePath: '',
+              batchId: '',
+              batchLabel: '',
               folderName: item.folder_name,
               username: item.username,
               fileName: item.original_name,

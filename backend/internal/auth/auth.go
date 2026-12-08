@@ -621,8 +621,22 @@ func UnlockLoginAttempts(conn *sql.DB, kind, targetKey string) (int64, error) {
 	return res.RowsAffected()
 }
 
+// AuditLogItem represents a single file or subfolder entry associated with a batch audit log row.
+type AuditLogItem struct {
+	ID        int64  `json:"id"`
+	ItemType  string `json:"item_type"`
+	ItemName  string `json:"item_name"`
+	ItemPath  string `json:"item_path"`
+	SizeBytes int64  `json:"size_bytes"`
+}
+
 // RecordAudit writes an entry into audit_logs best-effort.
 func RecordAudit(conn *sql.DB, actorID *int64, actorName, action, targetType, targetID, targetName, detail, ipAddr, status string) {
+	RecordAuditWithItems(conn, actorID, actorName, action, targetType, targetID, targetName, detail, ipAddr, status, nil)
+}
+
+// RecordAuditWithItems writes an audit_logs entry and any associated batch items atomically.
+func RecordAuditWithItems(conn *sql.DB, actorID *int64, actorName, action, targetType, targetID, targetName, detail, ipAddr, status string, items []AuditLogItem) {
 	if conn == nil {
 		return
 	}
@@ -633,9 +647,151 @@ func RecordAudit(conn *sql.DB, actorID *int64, actorName, action, targetType, ta
 	if actorID != nil {
 		aid = *actorID
 	}
-	_, _ = conn.Exec(
+	now := time.Now().Unix()
+	if len(items) == 0 {
+		_, _ = conn.Exec(
+			`INSERT INTO audit_logs (actor_id, actor_name, action, target_type, target_id, target_name, detail, ip_addr, status, created_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			aid, actorName, action, targetType, targetID, targetName, detail, ipAddr, status, now,
+		)
+		return
+	}
+
+	tx, err := conn.Begin()
+	if err != nil {
+		return
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	res, err := tx.Exec(
 		`INSERT INTO audit_logs (actor_id, actor_name, action, target_type, target_id, target_name, detail, ip_addr, status, created_at)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		aid, actorName, action, targetType, targetID, targetName, detail, ipAddr, status, time.Now().Unix(),
+		aid, actorName, action, targetType, targetID, targetName, detail, ipAddr, status, now,
 	)
+	if err != nil {
+		return
+	}
+	auditID, err := res.LastInsertId()
+	if err != nil || auditID <= 0 {
+		return
+	}
+	if err := insertAuditItemsTx(tx, auditID, items); err != nil {
+		return
+	}
+	_ = tx.Commit()
+}
+
+func insertAuditItemsTx(tx *sql.Tx, auditID int64, items []AuditLogItem) error {
+	if len(items) == 0 {
+		return nil
+	}
+	if len(items) == 1 {
+		itype := items[0].ItemType
+		if itype == "" {
+			itype = "file"
+		}
+		_, err := tx.Exec(
+			`INSERT INTO audit_log_items (audit_id, item_type, item_name, item_path, size_bytes) VALUES (?, ?, ?, ?, ?)`,
+			auditID, itype, items[0].ItemName, items[0].ItemPath, items[0].SizeBytes,
+		)
+		return err
+	}
+	stmt, err := tx.Prepare(`INSERT INTO audit_log_items (audit_id, item_type, item_name, item_path, size_bytes) VALUES (?, ?, ?, ?, ?)`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	for _, item := range items {
+		itype := item.ItemType
+		if itype == "" {
+			itype = "file"
+		}
+		if _, err := stmt.Exec(auditID, itype, item.ItemName, item.ItemPath, item.SizeBytes); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// RecordBatchUploadAudit aggregates multiple completed files from the same folder/batch upload
+// into a single summary audit_logs entry while storing each uploaded item in audit_log_items.
+func RecordBatchUploadAudit(conn *sql.DB, actorID int64, actorName, batchID, batchLabel, folderName, fileName, itemPath string, fileBytes int64, ipAddr string) {
+	if conn == nil || batchID == "" {
+		return
+	}
+	if batchLabel == "" {
+		batchLabel = folderName
+	}
+	now := time.Now().Unix()
+	initialDetail := fmt.Sprintf("共 1 个文件 · %s · 目录：%s", FormatHumanBytes(fileBytes), folderName)
+
+	tx, err := conn.Begin()
+	if err != nil {
+		return
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var auditID, newCount, newBytes int64
+	if err := tx.QueryRow(`
+		INSERT INTO audit_logs (actor_id, actor_name, action, target_type, target_id, target_name, detail, ip_addr, status, batch_id, batch_file_count, batch_total_bytes, created_at)
+		VALUES (?, ?, 'upload_batch', 'batch', ?, ?, ?, ?, 'success', ?, 1, ?, ?)
+		ON CONFLICT(actor_id, batch_id) WHERE batch_id != '' DO UPDATE SET
+			batch_file_count = audit_logs.batch_file_count + 1,
+			batch_total_bytes = audit_logs.batch_total_bytes + excluded.batch_total_bytes,
+			ip_addr = excluded.ip_addr,
+			created_at = excluded.created_at
+		RETURNING id, batch_file_count, batch_total_bytes
+	`, actorID, actorName, batchID, batchLabel, initialDetail, ipAddr, batchID, fileBytes, now).Scan(&auditID, &newCount, &newBytes); err != nil {
+		return
+	}
+
+	if newCount > 1 {
+		detail := fmt.Sprintf("共 %d 个文件 · %s · 目录：%s", newCount, FormatHumanBytes(newBytes), folderName)
+		if _, err := tx.Exec(`UPDATE audit_logs SET detail = ? WHERE id = ?`, detail, auditID); err != nil {
+			return
+		}
+	}
+
+	if fileName != "" {
+		if err := insertAuditItemsTx(tx, auditID, []AuditLogItem{{
+			ItemType:  "file",
+			ItemName:  fileName,
+			ItemPath:  itemPath,
+			SizeBytes: fileBytes,
+		}}); err != nil {
+			return
+		}
+	}
+
+	_ = tx.Commit()
+}
+
+// FormatBatchTargetSummary returns a compact target_name summary string for multi-item batch logs.
+func FormatBatchTargetSummary(firstName string, total int, unit string) string {
+	if total <= 0 {
+		return "0 " + unit
+	}
+	firstName = strings.TrimSpace(firstName)
+	if total == 1 && firstName != "" {
+		return firstName
+	}
+	if firstName != "" {
+		return fmt.Sprintf("%s 等 %d %s", firstName, total, unit)
+	}
+	return fmt.Sprintf("%d %s", total, unit)
+}
+
+// FormatHumanBytes formats a byte count into a human-readable string (B/KB/MB/GB/TB).
+func FormatHumanBytes(b int64) string {
+	if b < 1024 {
+		return fmt.Sprintf("%d B", b)
+	}
+	units := []string{"KB", "MB", "GB", "TB"}
+	val := float64(b)
+	idx := -1
+	for val >= 1024 && idx < len(units)-1 {
+		val /= 1024
+		idx++
+	}
+	return fmt.Sprintf("%.2f %s", val, units[idx])
 }
