@@ -125,31 +125,6 @@
         </div>
       </div>
 
-      <!-- Breadcrumb Navigation Bar (shown inside subfolders) -->
-      <div v-if="!isCrossFolderSearch && !hasSearchQuery && breadcrumbs.length > 1" class="trans-breadcrumbs">
-        <button
-          type="button"
-          class="trans-crumb-back"
-          title="返回上一级"
-          @click="goParentBreadcrumb"
-        >
-          <CornerLeftUp :size="14" />
-          <span>上一级</span>
-        </button>
-        <span class="trans-crumb-divider">|</span>
-        <template v-for="(crumb, idx) in breadcrumbs" :key="crumb.id ?? 'root'">
-          <ChevronRight v-if="idx > 0" :size="14" style="color: var(--trans-text-secondary); flex-shrink: 0;" />
-          <button
-            type="button"
-            class="trans-crumb-btn"
-            :class="{ 'trans-crumb-btn--active': idx === breadcrumbs.length - 1 }"
-            @click="emit('select-subfolder', crumb.id)"
-          >
-            {{ crumb.name }}
-          </button>
-        </template>
-      </div>
-
       <!-- Search + Optional Cross-Folder Scope Toggle + ButtonToggle Time Filter -->
       <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;">
         <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap; max-width: 100%;">
@@ -200,6 +175,41 @@
 
     <!-- Netdisk-style File List Card -->
     <va-card class="trans-card" style="padding: 8px 16px 16px; flex: 1; overflow-x: auto;">
+      <!-- Permanent fixed-height breadcrumb bar directly above table header (zero layout shift) -->
+      <div class="trans-breadcrumbs">
+        <template v-if="isCrossFolderSearch || hasSearchQuery">
+          <span class="trans-crumb-btn trans-crumb-btn--active">
+            搜索结果 · {{ isCrossFolderSearch ? '全部可见目录' : (currentFolder?.name || '当前目录') }}
+          </span>
+        </template>
+        <template v-else-if="displayBreadcrumbs.length > 0">
+          <template v-if="displayBreadcrumbs.length > 1">
+            <button
+              type="button"
+              class="trans-crumb-back"
+              title="返回上一级"
+              @click="goParentBreadcrumb"
+            >
+              <CornerLeftUp :size="14" />
+              <span>返回上一级</span>
+            </button>
+            <span class="trans-crumb-divider">|</span>
+          </template>
+          <template v-for="(crumb, idx) in displayBreadcrumbs" :key="crumb.id ?? 'root'">
+            <ChevronRight v-if="idx > 0" :size="14" style="color: var(--trans-text-secondary); flex-shrink: 0;" />
+            <button
+              type="button"
+              class="trans-crumb-btn"
+              :class="{ 'trans-crumb-btn--active': idx === displayBreadcrumbs.length - 1 }"
+              @click="navigateToBreadcrumb(crumb.id)"
+            >
+              {{ crumb.name }}
+            </button>
+          </template>
+        </template>
+        <span v-else class="trans-crumb-btn trans-crumb-btn--active">暂无目录</span>
+      </div>
+
       <va-data-table
         v-model="tableSelection"
         :items="tableItems"
@@ -262,7 +272,7 @@
             <div
               class="trans-name-main"
               :style="rowData.row_kind === 'subfolder' ? { cursor: 'pointer' } : undefined"
-              @click="rowData.row_kind === 'subfolder' && emit('select-subfolder', rowData.subfolder.id)"
+              @click="rowData.row_kind === 'subfolder' && enterSubfolder(rowData.subfolder)"
             >
               <UploadCloud
                 v-if="rowData.row_kind === 'upload'"
@@ -380,7 +390,7 @@
                   <button
                     type="button"
                     class="trans-dropdown-item"
-                    @click="activeMenuId = null; emit('select-subfolder', rowData.subfolder.id)"
+                    @click="activeMenuId = null; enterSubfolder(rowData.subfolder)"
                   >
                     打开文件夹
                   </button>
@@ -999,7 +1009,7 @@
           <button
             type="button"
             class="trans-context-item"
-            @click="runContextAction(() => emit('select-subfolder', (contextMenu.row as SubfolderRow).subfolder.id))"
+            @click="runContextAction(() => enterSubfolder((contextMenu.row as SubfolderRow).subfolder))"
           >
             <Folder :size="15" />
             <span>打开文件夹</span>
@@ -1709,12 +1719,43 @@ const canBatchDelete = computed(() => {
 
 const canBatchMove = computed(() => canBatchDelete.value && uploadableFolders.value.length > 0)
 
+const displayBreadcrumbs = computed<BreadcrumbItem[]>(() => {
+  if (breadcrumbs.value.length > 0) return breadcrumbs.value
+  if (currentFolder.value) return [{ id: null, name: currentFolder.value.name }]
+  return []
+})
+
+function enterSubfolder(sub: SubfolderView) {
+  if (sub.id === props.selectedSubfolderId) return
+  const base = displayBreadcrumbs.value.length > 0
+    ? [...displayBreadcrumbs.value]
+    : currentFolder.value
+      ? [{ id: null, name: currentFolder.value.name }]
+      : []
+  if (!base.some((b) => b.id === sub.id)) {
+    base.push({ id: sub.id, name: sub.name })
+  }
+  breadcrumbs.value = base
+  emit('select-subfolder', sub.id)
+}
+
+function navigateToBreadcrumb(crumbId: number | null) {
+  if (crumbId === props.selectedSubfolderId) return
+  const idx = breadcrumbs.value.findIndex((b) => b.id === crumbId)
+  if (idx >= 0) {
+    breadcrumbs.value = breadcrumbs.value.slice(0, idx + 1)
+  }
+  emit('select-subfolder', crumbId)
+}
+
 function goParentBreadcrumb() {
-  if (breadcrumbs.value.length < 2) {
+  const list = displayBreadcrumbs.value
+  if (list.length < 2) {
     emit('select-subfolder', null)
     return
   }
-  const parent = breadcrumbs.value[breadcrumbs.value.length - 2]
+  const parent = list[list.length - 2]
+  breadcrumbs.value = list.slice(0, list.length - 1)
   emit('select-subfolder', parent?.id ?? null)
 }
 
@@ -1807,14 +1848,18 @@ watch(searchScope, () => {
 
 watch(
   () => [props.selectedFolderId, props.selectedSubfolderId] as const,
-  ([newFolder], [oldFolder]) => {
+  ([newFolder, newSub], [oldFolder, oldSub]) => {
     const scopeWillTriggerLoad = newFolder !== oldFolder && searchScope.value === 'all' && hasSearchQuery.value
     if (newFolder !== oldFolder) {
       searchScope.value = 'folder'
       dragCounter.value = 0
+      if (currentFolder.value) {
+        breadcrumbs.value = [{ id: null, name: currentFolder.value.name }]
+      }
     }
+    const isSameRootSubNav = newFolder === oldFolder && newSub !== oldSub
     if (!scopeWillTriggerLoad && timePreset.value !== 'custom') {
-      void loadFiles(1)
+      void loadFiles(1, isSameRootSubNav)
     }
   },
 )
@@ -2435,10 +2480,20 @@ defineExpose({ loadFiles })
   display: flex;
   align-items: center;
   gap: 6px;
-  margin-top: 10px;
-  padding-top: 10px;
-  border-top: 1px dashed var(--trans-border);
-  flex-wrap: wrap;
+  height: 36px;
+  box-sizing: border-box;
+  padding: 2px 4px 6px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid var(--trans-border);
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  overflow-y: hidden;
+  white-space: nowrap;
+  scrollbar-width: none;
+}
+
+.trans-breadcrumbs::-webkit-scrollbar {
+  display: none;
 }
 
 .trans-move-crumb-bar {

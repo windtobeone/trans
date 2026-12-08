@@ -10,6 +10,11 @@ const app = createApp(App)
 app.use(
   createVuestic({
     config: {
+      components: {
+        VaModal: {
+          withoutTransitions: true,
+        },
+      },
       colors: {
         currentPresetName: 'warmPaper',
         presets: {

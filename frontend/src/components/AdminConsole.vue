@@ -161,9 +161,9 @@
       </va-data-table>
     </va-card>
 
-    <!-- 4. Security & Audit -->
+    <!-- 4. Security Policies -->
     <template v-if="activeTab === 'admin-security'">
-      <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 16px;">
+      <div style="display: flex; flex-direction: column; gap: 16px;">
         <!-- Password Complexity Policy Card -->
         <va-card class="trans-card" style="padding: 18px;">
           <div style="display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; margin-bottom: 14px; flex-wrap: wrap;">
@@ -259,9 +259,10 @@
           </div>
         </va-card>
       </div>
+    </template>
 
-      <!-- Active Lockouts & Failures -->
-      <va-card class="trans-card" style="padding: 18px;">
+    <!-- 5. Active Lockouts & Failures -->
+    <va-card v-if="activeTab === 'admin-locks'" class="trans-card" style="padding: 18px; min-height: 360px;">
         <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; flex-wrap: wrap; gap: 10px;">
           <div>
             <h3 style="margin: 0; font-size: 16px;">当前受限与异常失败记录</h3>
@@ -277,36 +278,47 @@
           </div>
         </div>
 
-        <va-data-table :items="securityAttempts" :columns="attemptColumns" :loading="loadingSecurity" no-data-html="当前无受限或异常登录记录">
-          <template #cell(kind)="{ rowData }">
-            <va-badge
-              :text="rowData.kind === 'account' ? '账号' : '来源 IP'"
-              :color="rowData.kind === 'account' ? 'primary' : 'info'"
-            />
-          </template>
-          <template #cell(status)="{ rowData }">
-            <va-chip size="small" :color="rowData.is_locked ? 'danger' : 'warning'" outline>
-              {{ rowData.is_locked ? `已锁定 (Lv.${rowData.lock_level})` : `失败 ${rowData.fail_count} 次` }}
-            </va-chip>
-          </template>
-          <template #cell(locked_until)="{ rowData }">
-            <span class="tabular-nums">
-              {{ rowData.is_locked ? formatTime(rowData.locked_until) : '-' }}
-            </span>
-          </template>
-          <template #cell(last_fail_at)="{ rowData }">
-            <span class="tabular-nums">{{ formatTime(rowData.last_fail_at) }}</span>
-          </template>
-          <template #cell(actions)="{ rowData }">
-            <va-button preset="secondary" size="small" color="primary" @click="unlockAttempt(rowData)">
-              解锁
-            </va-button>
-          </template>
-        </va-data-table>
-      </va-card>
+        <div class="trans-fixed-table-wrap">
+          <va-data-table
+            :items="securityAttempts"
+            :columns="attemptColumns"
+            :loading="loadingSecurity"
+            :animated="false"
+            no-data-html="当前无受限或异常登录记录"
+          >
+            <template #cell(kind)="{ rowData }">
+              <va-badge
+                :text="rowData.kind === 'account' ? '账号' : '来源 IP'"
+                :color="rowData.kind === 'account' ? 'primary' : 'info'"
+              />
+            </template>
+            <template #cell(target_key)="{ rowData }">
+              <span class="trans-cell-ellipsis" :title="rowData.target_key">{{ rowData.target_key }}</span>
+            </template>
+            <template #cell(status)="{ rowData }">
+              <va-chip size="small" :color="rowData.is_locked ? 'danger' : 'warning'" outline>
+                {{ rowData.is_locked ? `已锁定 (Lv.${rowData.lock_level})` : `失败 ${rowData.fail_count} 次` }}
+              </va-chip>
+            </template>
+            <template #cell(locked_until)="{ rowData }">
+              <span class="tabular-nums">
+                {{ rowData.is_locked ? formatTime(rowData.locked_until) : '-' }}
+              </span>
+            </template>
+            <template #cell(last_fail_at)="{ rowData }">
+              <span class="tabular-nums">{{ formatTime(rowData.last_fail_at) }}</span>
+            </template>
+            <template #cell(actions)="{ rowData }">
+              <va-button preset="secondary" size="small" color="primary" @click="unlockAttempt(rowData)">
+                解锁
+              </va-button>
+            </template>
+          </va-data-table>
+        </div>
+    </va-card>
 
-      <!-- Audit Logs -->
-      <va-card class="trans-card" style="padding: 18px;">
+    <!-- 6. Audit Logs -->
+    <va-card v-if="activeTab === 'admin-audit'" class="trans-card trans-audit-card" style="padding: 18px;">
         <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; flex-wrap: wrap; gap: 10px;">
           <div>
             <h3 style="margin: 0; font-size: 16px;">操作审计日志</h3>
@@ -320,6 +332,7 @@
               placeholder="搜索操作人 / 目标 / IP..."
               clearable
               style="width: 220px;"
+              @keydown.enter="loadAuditLogs(1)"
             />
             <select v-model="auditStatus" class="trans-native-select" @change="loadAuditLogs(1)">
               <option value="">全部状态</option>
@@ -331,37 +344,65 @@
           </div>
         </div>
 
-        <va-data-table :items="auditLogs" :columns="auditColumns" :loading="loadingAudit" no-data-html="暂无审计日志">
-          <template #cell(created_at)="{ rowData }">
-            <span class="tabular-nums" style="font-size: 12px;">{{ formatTime(rowData.created_at) }}</span>
-          </template>
-          <template #cell(action)="{ rowData }">
-            <span style="font-size: 12px; font-weight: 600;">{{ formatAuditAction(rowData.action) }}</span>
-          </template>
-          <template #cell(status)="{ rowData }">
-            <va-chip
-              size="small"
-              outline
-              :color="rowData.status === 'success' ? 'success' : rowData.status === 'blocked' ? 'warning' : 'danger'"
-            >
-              {{ rowData.status === 'success' ? '成功' : rowData.status === 'blocked' ? '已拦截' : '失败' }}
-            </va-chip>
-          </template>
-          <template #cell(ip_addr)="{ rowData }">
-            <span class="tabular-nums" style="font-size: 12px; color: var(--trans-text-secondary);">{{ rowData.ip_addr || '-' }}</span>
-          </template>
-        </va-data-table>
+        <div class="trans-audit-table-wrap trans-fixed-table-wrap">
+          <va-data-table
+            :items="auditLogs"
+            :columns="auditColumns"
+            :loading="loadingAudit"
+            :animated="false"
+            no-data-html="<div style='padding:48px 0;color:var(--trans-text-secondary);'>暂无审计日志</div>"
+          >
+            <template #cell(created_at)="{ rowData }">
+              <span class="tabular-nums" style="font-size: 12px; white-space: nowrap;">{{ formatTime(rowData.created_at) }}</span>
+            </template>
+            <template #cell(actor_name)="{ rowData }">
+              <span class="trans-cell-ellipsis" :title="rowData.actor_name || '-'">{{ rowData.actor_name || '-' }}</span>
+            </template>
+            <template #cell(action)="{ rowData }">
+              <span class="trans-cell-ellipsis" style="font-size: 12px; font-weight: 600;" :title="formatAuditAction(rowData.action)">
+                {{ formatAuditAction(rowData.action) }}
+              </span>
+            </template>
+            <template #cell(target_name)="{ rowData }">
+              <span class="trans-cell-ellipsis" :title="rowData.target_name || '-'">{{ rowData.target_name || '-' }}</span>
+            </template>
+            <template #cell(status)="{ rowData }">
+              <va-chip
+                size="small"
+                outline
+                :color="rowData.status === 'success' ? 'success' : rowData.status === 'blocked' ? 'warning' : 'danger'"
+              >
+                {{ rowData.status === 'success' ? '成功' : rowData.status === 'blocked' ? '已拦截' : '失败' }}
+              </va-chip>
+            </template>
+            <template #cell(ip_addr)="{ rowData }">
+              <span class="tabular-nums trans-cell-ellipsis" style="font-size: 12px; color: var(--trans-text-secondary);" :title="rowData.ip_addr || '-'">
+                {{ rowData.ip_addr || '-' }}
+              </span>
+            </template>
+            <template #cell(detail)="{ rowData }">
+              <span class="trans-cell-ellipsis" style="font-size: 12px; color: var(--trans-text-secondary);" :title="rowData.detail || '-'">
+                {{ rowData.detail || '-' }}
+              </span>
+            </template>
+          </va-data-table>
+        </div>
 
-        <div v-if="auditTotal > auditPageSize" style="display: flex; justify-content: flex-end; margin-top: 12px;">
+        <div class="trans-audit-footer">
+          <span class="tabular-nums" style="font-size: 12px; color: var(--trans-text-secondary);">
+            共 {{ auditTotal }} 条日志
+          </span>
           <va-pagination
+            v-if="auditTotal > auditPageSize"
             v-model="auditPage"
             :pages="Math.ceil(auditTotal / auditPageSize)"
             :visible-pages="5"
+            buttons-preset="secondary"
+            color="primary"
             @update:model-value="loadAuditLogs($event)"
           />
         </div>
-      </va-card>
-    </template>
+    </va-card>
 
     <!-- User Modal -->
     <va-modal v-model="userModalOpen" hide-default-actions allow-body-scroll size="medium">
@@ -498,13 +539,14 @@ import { formatBytes, formatTime } from '../utils/format'
 import { evaluatePasswordChecks } from '../utils/passwordPolicy'
 
 const props = defineProps<{
-  activeTab: 'admin-users' | 'admin-folders' | 'admin-storage' | 'admin-security'
+  activeTab: 'admin-users' | 'admin-folders' | 'admin-storage' | 'admin-security' | 'admin-locks' | 'admin-audit'
   folders: FolderView[]
 }>()
 
 const emit = defineEmits<{
   (e: 'refresh-folders'): void
   (e: 'refresh-storage', usage: DiskUsage): void
+  (e: 'refresh-locks', lockedCount: number): void
   (e: 'notify', msg: string, color?: string): void
 }>()
 
@@ -608,23 +650,23 @@ const uploadColumns = [
 ]
 
 const attemptColumns = [
-  { key: 'kind', label: '维度' },
-  { key: 'target_key', label: '目标账号 / IP' },
-  { key: 'status', label: '当前状态' },
-  { key: 'last_ip', label: '最近来源 IP' },
-  { key: 'locked_until', label: '自动解锁时间' },
-  { key: 'last_fail_at', label: '最近失败时间' },
-  { key: 'actions', label: '操作', align: 'right' as const },
+  { key: 'kind', label: '维度', width: '90px' },
+  { key: 'target_key', label: '目标账号 / IP', width: '180px' },
+  { key: 'status', label: '当前状态', width: '130px' },
+  { key: 'last_ip', label: '最近来源 IP', width: '140px' },
+  { key: 'locked_until', label: '自动解锁时间', width: '150px' },
+  { key: 'last_fail_at', label: '最近失败时间', width: '150px' },
+  { key: 'actions', label: '操作', width: '90px', align: 'right' as const },
 ]
 
 const auditColumns = [
-  { key: 'created_at', label: '时间' },
-  { key: 'actor_name', label: '操作人' },
-  { key: 'action', label: '操作类型' },
-  { key: 'target_name', label: '操作对象' },
-  { key: 'status', label: '结果' },
-  { key: 'ip_addr', label: '来源 IP' },
-  { key: 'detail', label: '备注' },
+  { key: 'created_at', label: '时间', width: '148px' },
+  { key: 'actor_name', label: '操作人', width: '96px' },
+  { key: 'action', label: '操作类型', width: '124px' },
+  { key: 'target_name', label: '操作对象', width: '220px' },
+  { key: 'status', label: '结果', width: '84px' },
+  { key: 'ip_addr', label: '来源 IP', width: '132px' },
+  { key: 'detail', label: '备注', width: '200px' },
 ]
 
 async function loadUsers() {
@@ -866,6 +908,7 @@ async function loadSecurity() {
     Object.assign(secBrutePolicy, res.brute_force_policy)
     activePasswordPolicy.value = { ...res.password_policy }
     securityAttempts.value = res.attempts
+    emit('refresh-locks', res.attempts.filter((a) => a.is_locked).length)
   } catch (err: any) {
     emit('notify', err?.message || '加载安全配置失败', 'danger')
   } finally {
@@ -965,25 +1008,22 @@ function formatAuditAction(action: string): string {
   return AUDIT_ACTION_LABELS[action] || action
 }
 
+function loadTabData(tab: string) {
+  if (tab === 'admin-users') void loadUsers()
+  if (tab === 'admin-storage') void loadStorageAndActive()
+  if (tab === 'admin-security' || tab === 'admin-locks') void loadSecurity()
+  if (tab === 'admin-audit') void loadAuditLogs(1)
+}
+
 watch(
   () => props.activeTab,
   (tab) => {
-    if (tab === 'admin-users') void loadUsers()
-    if (tab === 'admin-storage') void loadStorageAndActive()
-    if (tab === 'admin-security') {
-      void loadSecurity()
-      void loadAuditLogs(1)
-    }
+    loadTabData(tab)
   },
 )
 
 onMounted(() => {
-  if (props.activeTab === 'admin-users') void loadUsers()
-  if (props.activeTab === 'admin-storage') void loadStorageAndActive()
-  if (props.activeTab === 'admin-security') {
-    void loadSecurity()
-    void loadAuditLogs(1)
-  }
+  loadTabData(props.activeTab)
 })
 </script>
 
@@ -1055,5 +1095,43 @@ onMounted(() => {
 }
 .trans-pw-rule--ok {
   color: var(--trans-success);
+}
+.trans-fixed-table-wrap {
+  overflow-x: auto;
+}
+.trans-fixed-table-wrap :deep(table) {
+  table-layout: fixed;
+  width: 100%;
+  min-width: 920px;
+}
+.trans-fixed-table-wrap :deep(.va-data-table__table-th),
+.trans-fixed-table-wrap :deep(.va-data-table__table-td) {
+  overflow: hidden;
+  vertical-align: middle;
+}
+.trans-audit-card {
+  min-height: calc(100vh - 96px);
+  display: flex;
+  flex-direction: column;
+}
+.trans-audit-table-wrap {
+  flex: 1;
+}
+.trans-audit-footer {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  min-height: 36px;
+  margin-top: auto;
+  padding-top: 12px;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.trans-cell-ellipsis {
+  display: block;
+  width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 </style>

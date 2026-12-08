@@ -22,6 +22,7 @@
         :active-view="activeView"
         :is-super-admin="user?.role === 'super_admin'"
         :disk-usage="diskUsage"
+        :locked-count="lockedCount"
         @select-folder="selectFolder"
         @select-admin="selectAdmin"
       />
@@ -47,6 +48,7 @@
           :folders="folders"
           @refresh-folders="refreshFolders"
           @refresh-storage="onAdminStorageRefreshed"
+          @refresh-locks="lockedCount = $event"
           @notify="notify"
         />
       </main>
@@ -76,8 +78,15 @@ const AdminConsole = defineAsyncComponent(() => import('./components/AdminConsol
 const { applyPreset } = useColors()
 const { init: initToast, closeAll: closeAllToasts } = useToast()
 
-type ActiveView = 'files' | 'admin-users' | 'admin-folders' | 'admin-storage' | 'admin-security'
-const ADMIN_VIEWS = new Set<ActiveView>(['admin-users', 'admin-folders', 'admin-storage', 'admin-security'])
+type ActiveView = 'files' | 'admin-users' | 'admin-folders' | 'admin-storage' | 'admin-security' | 'admin-locks' | 'admin-audit'
+const ADMIN_VIEWS = new Set<ActiveView>([
+  'admin-users',
+  'admin-folders',
+  'admin-storage',
+  'admin-security',
+  'admin-locks',
+  'admin-audit',
+])
 
 function parseRouteFromUrl(): { view: ActiveView; folderId: number | null; subfolderId: number | null } {
   if (typeof window === 'undefined') {
@@ -132,6 +141,7 @@ const selectedFolderId = ref<number | null>(initialRoute.folderId)
 const selectedSubfolderId = ref<number | null>(initialRoute.subfolderId)
 const activeView = ref<ActiveView>(initialRoute.view)
 const diskUsage = ref<DiskUsage | null>(null)
+const lockedCount = ref(0)
 
 const windowWidth = ref(typeof window !== 'undefined' ? window.innerWidth : 1280)
 const isMobile = computed(() => windowWidth.value < 860)
@@ -228,7 +238,7 @@ function selectSubfolder(subfolderId: number | null) {
   syncUrl(false)
 }
 
-function selectAdmin(view: 'admin-users' | 'admin-folders' | 'admin-storage' | 'admin-security') {
+function selectAdmin(view: 'admin-users' | 'admin-folders' | 'admin-storage' | 'admin-security' | 'admin-locks' | 'admin-audit') {
   activeView.value = view
   syncUrl(false)
   if (isMobile.value) sidebarOpen.value = false
@@ -257,10 +267,13 @@ async function refreshFolders() {
 async function refreshAdminStorage() {
   if (user.value?.role !== 'super_admin') {
     diskUsage.value = null
+    lockedCount.value = 0
     return
   }
   try {
-    diskUsage.value = await api.adminStorage()
+    const [usage, sec] = await Promise.all([api.adminStorage(), api.getAdminSecurity()])
+    diskUsage.value = usage
+    lockedCount.value = sec.attempts.filter((a) => a.is_locked).length
   } catch {
     // Ignore transient failure
   }
@@ -308,6 +321,7 @@ async function handleLogout() {
   await api.logout()
   user.value = null
   diskUsage.value = null
+  lockedCount.value = 0
   activeView.value = 'files'
   selectedFolderId.value = null
   selectedSubfolderId.value = null

@@ -14,10 +14,6 @@
         {{ mode === 'login' ? '未登录访客可浏览与下载公开目录；登录后解锁授权目录及上传管理权限。' : '修改后当前设备会话保持有效，请妥善保管新密码。' }}
       </p>
 
-      <va-alert v-if="errorMsg" color="danger" outline style="margin-bottom: 14px;">
-        {{ errorMsg }}
-      </va-alert>
-
       <form style="display: flex; flex-direction: column; gap: 14px;" @submit.prevent="handleSubmit">
         <template v-if="mode === 'login'">
           <va-input
@@ -65,13 +61,21 @@
           </div>
         </template>
 
-        <div style="display: flex; justify-content: flex-end; gap: 10px; margin-top: 6px;">
-          <va-button preset="secondary" type="button" @click="$emit('update:modelValue', false)">
-            取消
-          </va-button>
-          <va-button color="primary" type="submit" :loading="loading">
-            {{ mode === 'login' ? '立即登录' : '确认修改' }}
-          </va-button>
+        <div class="trans-modal-footer">
+          <div class="trans-modal-error-slot">
+            <div v-if="errorMsg" class="trans-modal-error" :title="errorMsg">
+              <AlertCircle :size="14" style="flex-shrink: 0;" />
+              <span class="trans-modal-error__text">{{ errorMsg }}</span>
+            </div>
+          </div>
+          <div class="trans-modal-actions">
+            <va-button preset="secondary" type="button" @click="$emit('update:modelValue', false)">
+              取消
+            </va-button>
+            <va-button color="primary" type="submit" :loading="loading">
+              {{ mode === 'login' ? '立即登录' : '确认修改' }}
+            </va-button>
+          </div>
         </div>
       </form>
     </div>
@@ -80,7 +84,7 @@
 
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { CheckCircle2, Circle } from 'lucide-vue-next'
+import { AlertCircle, CheckCircle2, Circle } from 'lucide-vue-next'
 import { api, type PasswordPolicy, type UserInfo } from '../api/client'
 import { evaluatePasswordChecks } from '../utils/passwordPolicy'
 
@@ -175,5 +179,46 @@ async function handleSubmit() {
 
 .trans-pw-rule--ok {
   color: var(--trans-success);
+}
+
+.trans-modal-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  height: 36px;
+  margin-top: 6px;
+}
+
+.trans-modal-error-slot {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+}
+
+.trans-modal-error {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--trans-danger);
+  font-size: 12px;
+  line-height: 1.3;
+  min-width: 0;
+}
+
+.trans-modal-error__text {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+
+.trans-modal-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
 }
 </style>

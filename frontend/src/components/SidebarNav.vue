@@ -65,7 +65,44 @@
         >
           <div style="display: flex; align-items: center; gap: 8px;">
             <ShieldCheck :size="16" />
-            <span>安全与审计</span>
+            <span>安全策略</span>
+          </div>
+        </div>
+
+        <div
+          class="trans-sidebar-item"
+          :class="{ active: activeView === 'admin-locks' }"
+          @click="$emit('select-admin', 'admin-locks')"
+        >
+          <div style="display: flex; align-items: center; gap: 8px;">
+            <ShieldAlert :size="16" />
+            <span>锁定管理</span>
+          </div>
+          <span
+            v-if="lockedCount > 0"
+            class="tabular-nums"
+            style="
+              font-size: 11px;
+              font-weight: 700;
+              line-height: 16px;
+              padding: 0 6px;
+              border-radius: 999px;
+              background: rgba(220, 38, 38, 0.14);
+              color: var(--trans-danger);
+            "
+          >
+            {{ lockedCount }}
+          </span>
+        </div>
+
+        <div
+          class="trans-sidebar-item"
+          :class="{ active: activeView === 'admin-audit' }"
+          @click="$emit('select-admin', 'admin-audit')"
+        >
+          <div style="display: flex; align-items: center; gap: 8px;">
+            <FileText :size="16" />
+            <span>审计日志</span>
           </div>
         </div>
       </template>
@@ -95,21 +132,22 @@
 
 <script setup lang="ts">
 import { computed } from 'vue'
-import { Globe, Lock, Users, FolderCog, HardDrive, ShieldCheck } from 'lucide-vue-next'
+import { Globe, Lock, Users, FolderCog, HardDrive, ShieldCheck, ShieldAlert, FileText } from 'lucide-vue-next'
 import type { DiskUsage, FolderView } from '../api/client'
 import { formatBytes } from '../utils/format'
 
 const props = defineProps<{
   folders: FolderView[]
   selectedFolderId: number | null
-  activeView: 'files' | 'admin-users' | 'admin-folders' | 'admin-storage' | 'admin-security'
+  activeView: 'files' | 'admin-users' | 'admin-folders' | 'admin-storage' | 'admin-security' | 'admin-locks' | 'admin-audit'
   isSuperAdmin: boolean
   diskUsage: DiskUsage | null
+  lockedCount: number
 }>()
 
 defineEmits<{
   (e: 'select-folder', folderId: number): void
-  (e: 'select-admin', view: 'admin-users' | 'admin-folders' | 'admin-storage' | 'admin-security'): void
+  (e: 'select-admin', view: 'admin-users' | 'admin-folders' | 'admin-storage' | 'admin-security' | 'admin-locks' | 'admin-audit'): void
 }>()
 
 const usedPercent = computed(() => {

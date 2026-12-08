@@ -111,8 +111,16 @@ body,
   background-color: transparent !important;
 }
 
-.va-modal__container .va-modal__dialog {
+:root {
+  --va-modal-basic-duration: 0s;
+  --va-modal-overlay-opacity: 0.45;
+  --va-modal-dialog-box-shadow: 0 10px 28px rgba(41, 40, 36, 0.16);
+}
+
+.va-modal__container .va-modal__dialog,
+.va-modal__dialog {
   background-color: var(--trans-bg-surface) !important;
   color: var(--trans-text-primary) !important;
   border: 1px solid var(--trans-border) !important;
+  box-shadow: var(--va-modal-dialog-box-shadow) !important;
 }
