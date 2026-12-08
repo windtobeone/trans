@@ -14,7 +14,13 @@
         </va-button>
       </div>
 
-      <va-data-table :items="users" :columns="userColumns" :loading="loadingUsers" no-data-html="暂无用户">
+      <va-data-table
+        :items="users"
+        :columns="userColumns"
+        :loading="loadingUsers"
+        :animated="false"
+        :no-data-html="(!usersLoaded || loadingUsers) ? '' : '暂无用户'"
+      >
         <template #cell(role)="{ rowData }">
           <va-badge
             :text="rowData.role === 'super_admin' ? '超级管理员' : '普通用户'"
@@ -144,7 +150,13 @@
       </div>
 
       <h4 style="margin: 8px 0 10px; font-size: 14px;">进行中 / 断电待恢复分片任务</h4>
-      <va-data-table :items="activeUploads" :columns="uploadColumns" no-data-html="当前无未完成分片任务">
+      <va-data-table
+        :items="activeUploads"
+        :columns="uploadColumns"
+        :loading="loadingStorage"
+        :animated="false"
+        :no-data-html="(!storageLoaded || loadingStorage) ? '' : '当前无未完成分片任务'"
+      >
         <template #cell(progress)="{ rowData }">
           <span class="tabular-nums">
             {{ rowData.uploaded_chunks }} / {{ rowData.total_chunks }} ({{ formatBytes(rowData.size_bytes) }})
@@ -279,81 +291,106 @@
         </div>
 
         <div class="trans-fixed-table-wrap">
-          <va-data-table
-            :items="securityAttempts"
-            :columns="attemptColumns"
-            :loading="loadingSecurity"
-            :animated="false"
-            no-data-html="当前无受限或异常登录记录"
-          >
-            <template #cell(kind)="{ rowData }">
-              <va-badge
-                :text="rowData.kind === 'account' ? '账号' : '来源 IP'"
-                :color="rowData.kind === 'account' ? 'primary' : 'info'"
-              />
-            </template>
-            <template #cell(target_key)="{ rowData }">
-              <span class="trans-cell-ellipsis" :title="rowData.target_key">{{ rowData.target_key }}</span>
-            </template>
-            <template #cell(status)="{ rowData }">
-              <va-chip size="small" :color="rowData.is_locked ? 'danger' : 'warning'" outline>
-                {{ rowData.is_locked ? `已锁定 (Lv.${rowData.lock_level})` : `失败 ${rowData.fail_count} 次` }}
-              </va-chip>
-            </template>
-            <template #cell(locked_until)="{ rowData }">
-              <span class="tabular-nums">
-                {{ rowData.is_locked ? formatTime(rowData.locked_until) : '-' }}
-              </span>
-            </template>
-            <template #cell(last_fail_at)="{ rowData }">
-              <span class="tabular-nums">{{ formatTime(rowData.last_fail_at) }}</span>
-            </template>
-            <template #cell(actions)="{ rowData }">
-              <va-button preset="secondary" size="small" color="primary" @click="unlockAttempt(rowData)">
-                解锁
-              </va-button>
-            </template>
-          </va-data-table>
+          <va-inner-loading :loading="loadingSecurity" color="primary">
+            <table class="trans-native-table trans-native-table--wide">
+              <colgroup>
+                <col style="width: 90px;" />
+                <col />
+                <col style="width: 130px;" />
+                <col style="width: 140px;" />
+                <col style="width: 150px;" />
+                <col style="width: 150px;" />
+                <col style="width: 90px;" />
+              </colgroup>
+              <thead>
+                <tr>
+                  <th>维度</th>
+                  <th>目标账号 / IP</th>
+                  <th>当前状态</th>
+                  <th>最近来源 IP</th>
+                  <th>自动解锁时间</th>
+                  <th>最近失败时间</th>
+                  <th style="text-align: right;">操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-if="securityLoaded && !loadingSecurity && securityAttempts.length === 0">
+                  <td colspan="7" class="trans-native-table__empty">当前无受限或异常登录记录</td>
+                </tr>
+                <tr v-for="rowData in securityAttempts" :key="`${rowData.kind}:${rowData.target_key}`">
+                  <td>
+                    <va-badge
+                      :text="rowData.kind === 'account' ? '账号' : '来源 IP'"
+                      :color="rowData.kind === 'account' ? 'primary' : 'info'"
+                    />
+                  </td>
+                  <td>
+                    <span class="trans-cell-ellipsis" :title="rowData.target_key">{{ rowData.target_key }}</span>
+                  </td>
+                  <td>
+                    <va-chip size="small" :color="rowData.is_locked ? 'danger' : 'warning'" outline>
+                      {{ rowData.is_locked ? `已锁定 (Lv.${rowData.lock_level})` : `失败 ${rowData.fail_count} 次` }}
+                    </va-chip>
+                  </td>
+                  <td>
+                    <span class="tabular-nums trans-cell-ellipsis" :title="rowData.last_ip || '-'">{{ rowData.last_ip || '-' }}</span>
+                  </td>
+                  <td>
+                    <span class="tabular-nums">{{ rowData.is_locked ? formatTime(rowData.locked_until) : '-' }}</span>
+                  </td>
+                  <td>
+                    <span class="tabular-nums">{{ formatTime(rowData.last_fail_at) }}</span>
+                  </td>
+                  <td style="text-align: right;">
+                    <va-button preset="secondary" size="small" color="primary" @click="unlockAttempt(rowData)">
+                      解锁
+                    </va-button>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </va-inner-loading>
         </div>
     </va-card>
 
     <!-- 6. Audit Logs -->
     <va-card v-if="activeTab === 'admin-audit'" class="trans-card trans-audit-card" style="padding: 18px;">
-        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; flex-wrap: wrap; gap: 10px;">
+        <div style="display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 10px; gap: 12px; flex-wrap: wrap;">
           <div>
             <h3 style="margin: 0; font-size: 16px;">操作审计日志</h3>
             <p style="margin: 4px 0 0; font-size: 12px; color: var(--trans-text-secondary);">
               记录登录认证、爆破拦截、文件传删改移、目录及安全策略变更轨迹。
             </p>
           </div>
-          <div style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center;">
-            <va-input
-              v-model="auditQuery"
-              placeholder="搜索文件名 / 操作人 / 目标 / IP..."
-              clearable
-              style="width: 230px;"
-              @keydown.enter="loadAuditLogs(1)"
-            />
-            <select v-model="auditAction" class="trans-native-select" @change="loadAuditLogs(1)">
-              <option value="">全部类型</option>
-              <option v-for="[act, label] in auditActionOptions" :key="act" :value="act">{{ label }}</option>
-            </select>
-            <select v-model="auditStatus" class="trans-native-select" @change="loadAuditLogs(1)">
-              <option value="">全部状态</option>
-              <option value="success">成功</option>
-              <option value="failed">失败</option>
-              <option value="blocked">已拦截</option>
-            </select>
-            <select v-model="auditTimePreset" class="trans-native-select" @change="onAuditTimePresetChange">
-              <option value="all">全部时间</option>
-              <option value="today">今天</option>
-              <option value="7d">近 7 天</option>
-              <option value="30d">近 30 天</option>
-              <option value="custom">自定义时间</option>
-            </select>
-            <va-button preset="secondary" size="small" @click="loadAuditLogs(1)">检索</va-button>
-            <va-button preset="secondary" size="small" @click="exportAuditLogsCsv">导出 CSV</va-button>
-          </div>
+          <va-button preset="secondary" size="small" @click="exportAuditLogsCsv">导出 CSV</va-button>
+        </div>
+
+        <div style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 12px;">
+          <va-input
+            v-model="auditQuery"
+            placeholder="搜索文件名 / 操作人 / 目标 / IP..."
+            clearable
+            style="width: 240px;"
+            @keydown.enter="loadAuditLogs(1)"
+          />
+          <select v-model="auditAction" class="trans-native-select" @change="loadAuditLogs(1)">
+            <option value="">全部类型</option>
+            <option v-for="[act, label] in auditActionOptions" :key="act" :value="act">{{ label }}</option>
+          </select>
+          <select v-model="auditStatus" class="trans-native-select" @change="loadAuditLogs(1)">
+            <option value="">全部状态</option>
+            <option value="success">成功</option>
+            <option value="failed">失败</option>
+            <option value="blocked">已拦截</option>
+          </select>
+          <select v-model="auditTimePreset" class="trans-native-select" @change="onAuditTimePresetChange">
+            <option value="all">全部时间</option>
+            <option value="today">今天</option>
+            <option value="7d">近 7 天</option>
+            <option value="30d">近 30 天</option>
+            <option value="custom">自定义时间</option>
+          </select>
+          <va-button preset="secondary" size="small" @click="loadAuditLogs(1)">检索</va-button>
         </div>
 
         <div
@@ -368,60 +405,83 @@
         </div>
 
         <div class="trans-audit-table-wrap trans-fixed-table-wrap">
-          <va-data-table
-            :items="auditLogs"
-            :columns="auditColumns"
-            :loading="loadingAudit"
-            :animated="false"
-            no-data-html="<div style='padding:48px 0;color:var(--trans-text-secondary);'>暂无审计日志</div>"
-          >
-            <template #cell(created_at)="{ rowData }">
-              <span class="tabular-nums" style="font-size: 12px; white-space: nowrap;">{{ formatTime(rowData.created_at) }}</span>
-            </template>
-            <template #cell(actor_name)="{ rowData }">
-              <span class="trans-cell-ellipsis" :title="rowData.actor_name || '-'">{{ rowData.actor_name || '-' }}</span>
-            </template>
-            <template #cell(action)="{ rowData }">
-              <span class="trans-cell-ellipsis" style="font-size: 12px; font-weight: 600;" :title="formatAuditAction(rowData.action)">
-                {{ formatAuditAction(rowData.action) }}
-              </span>
-            </template>
-            <template #cell(target_name)="{ rowData }">
-              <span class="trans-cell-ellipsis" :title="rowData.target_name || '-'">{{ rowData.target_name || '-' }}</span>
-            </template>
-            <template #cell(status)="{ rowData }">
-              <va-chip
-                size="small"
-                outline
-                :color="rowData.status === 'success' ? 'success' : rowData.status === 'blocked' ? 'warning' : 'danger'"
-              >
-                {{ rowData.status === 'success' ? '成功' : rowData.status === 'blocked' ? '已拦截' : '失败' }}
-              </va-chip>
-            </template>
-            <template #cell(ip_addr)="{ rowData }">
-              <span class="tabular-nums trans-cell-ellipsis" style="font-size: 12px; color: var(--trans-text-secondary);" :title="rowData.ip_addr || '-'">
-                {{ rowData.ip_addr || '-' }}
-              </span>
-            </template>
-            <template #cell(detail)="{ rowData }">
-              <div style="display: flex; align-items: center; gap: 6px; min-width: 0;">
-                <span class="trans-cell-ellipsis" style="flex: 1; font-size: 12px; color: var(--trans-text-secondary);" :title="rowData.detail || '-'">
-                  {{ rowData.detail || '-' }}
-                </span>
-                <va-button
-                  v-if="rowData.item_count > 0"
-                  preset="plain"
-                  size="small"
-                  color="primary"
-                  :disabled="openingAuditId === rowData.id"
-                  style="flex-shrink: 0; padding: 0 2px;"
-                  @click="openAuditItemsModal(rowData)"
-                >
-                  清单({{ rowData.item_count }})
-                </va-button>
-              </div>
-            </template>
-          </va-data-table>
+          <va-inner-loading :loading="loadingAudit" color="primary" style="min-height: 460px;">
+            <table class="trans-native-table trans-native-table--wide">
+              <colgroup>
+                <col style="width: 148px;" />
+                <col style="width: 96px;" />
+                <col style="width: 132px;" />
+                <col />
+                <col style="width: 84px;" />
+                <col style="width: 132px;" />
+                <col style="width: 280px;" />
+              </colgroup>
+              <thead>
+                <tr>
+                  <th>时间</th>
+                  <th>操作人</th>
+                  <th>操作类型</th>
+                  <th>操作对象</th>
+                  <th>结果</th>
+                  <th>来源 IP</th>
+                  <th>备注</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-if="auditLoaded && !loadingAudit && auditLogs.length === 0">
+                  <td colspan="7" class="trans-native-table__empty">暂无审计日志</td>
+                </tr>
+                <tr v-for="rowData in auditLogs" :key="rowData.id">
+                  <td>
+                    <span class="tabular-nums" style="font-size: 12px; white-space: nowrap;">{{ formatTime(rowData.created_at) }}</span>
+                  </td>
+                  <td>
+                    <span class="trans-cell-ellipsis" :title="rowData.actor_name || '-'">{{ rowData.actor_name || '-' }}</span>
+                  </td>
+                  <td>
+                    <span class="trans-cell-ellipsis" style="font-size: 12px; font-weight: 600;" :title="formatAuditAction(rowData.action)">
+                      {{ formatAuditAction(rowData.action) }}
+                    </span>
+                  </td>
+                  <td>
+                    <span class="trans-cell-ellipsis" :title="rowData.target_name || '-'">{{ rowData.target_name || '-' }}</span>
+                  </td>
+                  <td>
+                    <va-chip
+                      size="small"
+                      outline
+                      :color="rowData.status === 'success' ? 'success' : rowData.status === 'blocked' ? 'warning' : 'danger'"
+                    >
+                      {{ rowData.status === 'success' ? '成功' : rowData.status === 'blocked' ? '已拦截' : '失败' }}
+                    </va-chip>
+                  </td>
+                  <td>
+                    <span class="tabular-nums trans-cell-ellipsis" style="font-size: 12px; color: var(--trans-text-secondary);" :title="rowData.ip_addr || '-'">
+                      {{ rowData.ip_addr || '-' }}
+                    </span>
+                  </td>
+                  <td>
+                    <div style="display: flex; align-items: center; gap: 6px; min-width: 0;">
+                      <span class="trans-cell-ellipsis" style="flex: 1; font-size: 12px; color: var(--trans-text-secondary);" :title="rowData.detail || '-'">
+                        {{ rowData.detail || '-' }}
+                      </span>
+                      <va-button
+                        v-if="rowData.item_count > 0"
+                        preset="plain"
+                        size="small"
+                        color="primary"
+                        :disabled="openingAuditId === rowData.id"
+                        style="flex-shrink: 0; padding: 0 2px;"
+                        @click="openAuditItemsModal(rowData)"
+                      >
+                        清单({{ rowData.item_count }})
+                      </va-button>
+                    </div>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </va-inner-loading>
         </div>
 
         <div class="trans-audit-footer">
@@ -578,32 +638,51 @@
         </div>
 
         <div class="trans-audit-items-table-wrap">
-          <va-data-table
-            :items="auditItemsList"
-            :columns="auditItemColumns"
-            :loading="loadingAuditItems"
-            :animated="false"
-            :no-data-html="loadingAuditItems ? '' : '<div style=\'padding:36px 0;color:var(--trans-text-secondary);\'>无匹配明细记录</div>'"
-          >
-            <template #cell(item_type)="{ rowData }">
-              <va-chip size="small" outline :color="rowData.item_type === 'subfolder' ? 'warning' : 'primary'">
-                {{ rowData.item_type === 'subfolder' ? '子目录' : '文件' }}
-              </va-chip>
-            </template>
-            <template #cell(item_name)="{ rowData }">
-              <span class="trans-cell-ellipsis" style="font-weight: 500;" :title="rowData.item_name">{{ rowData.item_name }}</span>
-            </template>
-            <template #cell(item_path)="{ rowData }">
-              <span class="trans-cell-ellipsis" style="font-size: 12px; color: var(--trans-text-secondary);" :title="rowData.item_path || '-'">
-                {{ rowData.item_path || '-' }}
-              </span>
-            </template>
-            <template #cell(size_bytes)="{ rowData }">
-              <span class="tabular-nums" style="font-size: 12px; color: var(--trans-text-secondary);">
-                {{ rowData.item_type === 'subfolder' ? '-' : formatBytes(rowData.size_bytes) }}
-              </span>
-            </template>
-          </va-data-table>
+          <va-inner-loading :loading="loadingAuditItems" color="primary" style="min-height: 100%;">
+            <table class="trans-native-table">
+              <colgroup>
+                <col style="width: 76px;" />
+                <col style="width: 44%;" />
+                <col />
+                <col style="width: 92px;" />
+              </colgroup>
+              <thead>
+                <tr>
+                  <th>类型</th>
+                  <th>名称</th>
+                  <th>目录 / 路径</th>
+                  <th style="text-align: right;">大小</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-if="!loadingAuditItems && auditItemsList.length === 0">
+                  <td colspan="4" class="trans-native-table__empty" style="padding: 36px 10px !important;">
+                    无匹配明细记录
+                  </td>
+                </tr>
+                <tr v-for="rowData in auditItemsList" :key="rowData.id">
+                  <td>
+                    <va-chip size="small" outline :color="rowData.item_type === 'subfolder' ? 'warning' : 'primary'">
+                      {{ rowData.item_type === 'subfolder' ? '子目录' : '文件' }}
+                    </va-chip>
+                  </td>
+                  <td>
+                    <span class="trans-cell-ellipsis" style="font-weight: 500;" :title="rowData.item_name">{{ rowData.item_name }}</span>
+                  </td>
+                  <td>
+                    <span class="trans-cell-ellipsis" style="font-size: 12px; color: var(--trans-text-secondary);" :title="rowData.item_path || '-'">
+                      {{ rowData.item_path || '-' }}
+                    </span>
+                  </td>
+                  <td style="text-align: right;">
+                    <span class="tabular-nums" style="font-size: 12px; color: var(--trans-text-secondary);">
+                      {{ rowData.item_type === 'subfolder' ? '-' : formatBytes(rowData.size_bytes) }}
+                    </span>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </va-inner-loading>
         </div>
 
         <div class="trans-audit-items-footer">
@@ -671,8 +750,11 @@ const emit = defineEmits<{
 
 const users = ref<UserWithPerms[]>([])
 const loadingUsers = ref(false)
+const usersLoaded = ref(false)
 const storage = ref<DiskUsage | null>(null)
 const activeUploads = ref<ActiveUploadView[]>([])
+const loadingStorage = ref(false)
+const storageLoaded = ref(false)
 const gcLoading = ref(false)
 
 const userModalOpen = ref(false)
@@ -717,6 +799,7 @@ const secBrutePolicy = reactive<BruteForcePolicy>({
 })
 const securityAttempts = ref<LoginAttemptRecord[]>([])
 const loadingSecurity = ref(false)
+const securityLoaded = ref(false)
 const savingPolicy = ref(false)
 
 const auditLogs = ref<AuditLogView[]>([])
@@ -730,6 +813,7 @@ const auditTimePreset = ref<'all' | 'today' | '7d' | '30d' | 'custom'>('all')
 const auditCustomStart = ref('')
 const auditCustomEnd = ref('')
 const loadingAudit = ref(false)
+const auditLoaded = ref(false)
 
 const auditItemsModalOpen = ref(false)
 const auditItemsTarget = ref<AuditLogView | null>(null)
@@ -783,33 +867,6 @@ const uploadColumns = [
   { key: 'actions', label: '操作', align: 'right' as const },
 ]
 
-const attemptColumns = [
-  { key: 'kind', label: '维度', width: '90px' },
-  { key: 'target_key', label: '目标账号 / IP', width: '180px' },
-  { key: 'status', label: '当前状态', width: '130px' },
-  { key: 'last_ip', label: '最近来源 IP', width: '140px' },
-  { key: 'locked_until', label: '自动解锁时间', width: '150px' },
-  { key: 'last_fail_at', label: '最近失败时间', width: '150px' },
-  { key: 'actions', label: '操作', width: '90px', align: 'right' as const },
-]
-
-const auditColumns = [
-  { key: 'created_at', label: '时间', width: '148px' },
-  { key: 'actor_name', label: '操作人', width: '96px' },
-  { key: 'action', label: '操作类型', width: '124px' },
-  { key: 'target_name', label: '操作对象', width: '210px' },
-  { key: 'status', label: '结果', width: '84px' },
-  { key: 'ip_addr', label: '来源 IP', width: '132px' },
-  { key: 'detail', label: '备注', width: '240px' },
-]
-
-const auditItemColumns = [
-  { key: 'item_type', label: '类型', width: '76px' },
-  { key: 'item_name', label: '名称', width: '44%' },
-  { key: 'item_path', label: '目录 / 路径' },
-  { key: 'size_bytes', label: '大小', width: '92px', align: 'right' as const, thAlign: 'right' as const },
-]
-
 async function loadUsers() {
   loadingUsers.value = true
   try {
@@ -818,10 +875,12 @@ async function loadUsers() {
     emit('notify', err?.message || '加载用户失败', 'danger')
   } finally {
     loadingUsers.value = false
+    usersLoaded.value = true
   }
 }
 
 async function loadStorageAndActive() {
+  loadingStorage.value = true
   try {
     const [st, up] = await Promise.all([api.adminStorage(), api.listActiveUploads(true)])
     storage.value = st
@@ -829,6 +888,9 @@ async function loadStorageAndActive() {
     emit('refresh-storage', st)
   } catch (err: any) {
     emit('notify', err?.message || '加载存储信息失败', 'danger')
+  } finally {
+    loadingStorage.value = false
+    storageLoaded.value = true
   }
 }
 
@@ -1054,6 +1116,7 @@ async function loadSecurity() {
     emit('notify', err?.message || '加载安全配置失败', 'danger')
   } finally {
     loadingSecurity.value = false
+    securityLoaded.value = true
   }
 }
 
@@ -1150,6 +1213,7 @@ async function loadAuditLogs(targetPage = auditPage.value) {
     emit('notify', err?.message || '加载审计日志失败', 'danger')
   } finally {
     loadingAudit.value = false
+    auditLoaded.value = true
   }
 }
 
@@ -1364,25 +1428,57 @@ onMounted(() => {
   color: var(--trans-success);
 }
 .trans-fixed-table-wrap {
+  width: 100%;
   overflow-x: auto;
 }
-.trans-fixed-table-wrap :deep(table) {
-  table-layout: fixed;
+.trans-native-table {
   width: 100%;
+  border-collapse: collapse;
+  table-layout: fixed;
+  color: var(--trans-text-primary);
+}
+.trans-native-table--wide {
   min-width: 920px;
 }
-.trans-fixed-table-wrap :deep(.va-data-table__table-th),
-.trans-fixed-table-wrap :deep(.va-data-table__table-td) {
-  overflow: hidden;
+.trans-native-table th {
+  padding: 10px;
+  text-align: left;
   vertical-align: middle;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.6;
+  letter-spacing: 0.4px;
+  color: var(--trans-text-secondary);
+  border-bottom: 1px solid var(--trans-border);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.trans-native-table td {
+  padding: 10px;
+  text-align: left;
+  vertical-align: middle;
+  font-size: 14px;
+  border-bottom: 1px solid var(--trans-border);
+  overflow: hidden;
+}
+.trans-native-table tbody tr:last-child td {
+  border-bottom: none;
+}
+.trans-native-table__empty {
+  text-align: center !important;
+  color: var(--trans-text-secondary);
+  padding: 48px 10px !important;
 }
 .trans-audit-card {
+  width: 100%;
   min-height: calc(100vh - 96px);
   display: flex;
   flex-direction: column;
 }
 .trans-audit-table-wrap {
   flex: 1;
+  min-height: 460px;
 }
 .trans-audit-footer {
   display: flex;
@@ -1407,15 +1503,6 @@ onMounted(() => {
   scrollbar-gutter: stable;
   border: 1px solid var(--trans-border);
   border-radius: 8px;
-}
-.trans-audit-items-table-wrap :deep(table) {
-  table-layout: fixed;
-  width: 100%;
-}
-.trans-audit-items-table-wrap :deep(.va-data-table__table-th),
-.trans-audit-items-table-wrap :deep(.va-data-table__table-td) {
-  overflow: hidden;
-  vertical-align: middle;
 }
 .trans-audit-items-footer {
   display: flex;

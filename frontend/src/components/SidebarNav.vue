@@ -1,5 +1,5 @@
 <template>
-  <va-sidebar :minimized="false" width="250px" style="display: flex; flex-direction: column; justify-content: space-between; height: 100%;">
+  <aside class="trans-sidebar-aside">
     <div style="overflow-y: auto; flex: 1; padding-bottom: 16px;">
       <div class="trans-section-label">目录空间</div>
 
@@ -127,7 +127,7 @@
         总计 {{ formatBytes(diskUsage.total_bytes) }} · 阈值 {{ formatBytes(diskUsage.min_free_bytes) }}
       </div>
     </div>
-  </va-sidebar>
+  </aside>
 </template>
 
 <script setup lang="ts">
@@ -160,3 +160,18 @@ const lowDisk = computed(() => {
   return props.diskUsage.available_bytes <= props.diskUsage.min_free_bytes * 1.5
 })
 </script>
+
+<style scoped>
+.trans-sidebar-aside {
+  width: 250px;
+  min-width: 250px;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  box-sizing: border-box;
+  background-color: var(--trans-bg-sidebar);
+  border-right: 1px solid var(--trans-border);
+  color: var(--trans-text-primary);
+}
+</style>

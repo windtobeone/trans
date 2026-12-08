@@ -232,7 +232,7 @@ PRAGMA busy_timeout = 5000;
 
 ## 6. 前端设计规范（Vuestic UI + 暖米纸护眼配色）
 
-- **组件库**：`vuestic-ui`（使用 `VaLayout`、`VaNavbar`、`VaSidebar`、`VaButton`、`VaButtonToggle`、`VaButtonGroup`、`VaBadge`、`VaChip`、`VaDataTable`、`VaModal`、`VaInput`、`VaSelect`、`VaPagination`）
+- **组件库**：`vuestic-ui`（固定 `56px` 顶栏与 `250px` 侧栏采用原生静态 CSS 壳层以消除初始化重排，配合 `VaNavbar`、`VaButton`、`VaButtonToggle`、`VaButtonGroup`、`VaBadge`、`VaChip`、`VaDataTable`、`VaModal`、`VaInput`、`VaSelect`、`VaPagination`）
 - **暖米纸护眼色板（Warm Paper Theme）**：
   - `backgroundPrimary`（工作区底色）：`#F3F1EC`
   - `backgroundSecondary`（卡片/表格柔光表面）：`#FAF8F4`

@@ -1,6 +1,6 @@
 <template>
-  <va-layout :left="{ fixed: true, absolute: isMobile, order: 2 }" :top="{ fixed: true, order: 1 }">
-    <template #top>
+  <div class="trans-shell">
+    <header class="trans-shell-top">
       <TopNavbar
         :user="user"
         :is-dark="isDark"
@@ -12,48 +12,69 @@
         @go-home="goHome"
         @jump-to-upload="selectFolder"
       />
-    </template>
+    </header>
 
-    <template #left>
-      <SidebarNav
-        v-show="sidebarOpen"
-        :folders="folders"
-        :selected-folder-id="selectedFolderId"
-        :active-view="activeView"
-        :is-super-admin="user?.role === 'super_admin'"
-        :disk-usage="diskUsage"
-        :locked-count="lockedCount"
-        @select-folder="selectFolder"
-        @select-admin="selectAdmin"
+    <div
+      class="trans-shell-body"
+      :class="{ 'trans-shell-body--with-sidebar': sidebarOpen && !isMobile }"
+    >
+      <div
+        v-if="isMobile && sidebarOpen"
+        class="trans-shell-backdrop"
+        @click="sidebarOpen = false"
       />
-    </template>
-
-    <template #content>
-      <main style="padding: 18px 20px; max-width: 1440px; margin: 0 auto;">
-        <FileWorkspace
-          v-if="activeView === 'files'"
-          ref="workspaceRef"
+      <aside
+        v-show="sidebarOpen"
+        class="trans-shell-sidebar"
+        :class="{ 'trans-shell-sidebar--mobile': isMobile }"
+      >
+        <SidebarNav
           :folders="folders"
           :selected-folder-id="selectedFolderId"
-          :selected-subfolder-id="selectedSubfolderId"
-          @select-subfolder="selectSubfolder"
-          @upload-entries="handleUploadEntries"
-          @refresh-folders="refreshFolders"
-          @notify="notify"
+          :active-view="activeView"
+          :is-super-admin="user?.role === 'super_admin'"
+          :disk-usage="diskUsage"
+          :locked-count="lockedCount"
+          @select-folder="selectFolder"
+          @select-admin="selectAdmin"
         />
+      </aside>
 
-        <AdminConsole
-          v-else-if="user?.role === 'super_admin'"
-          :active-tab="activeView"
-          :folders="folders"
-          @refresh-folders="refreshFolders"
-          @refresh-storage="onAdminStorageRefreshed"
-          @refresh-locks="lockedCount = $event"
-          @notify="notify"
-        />
-      </main>
-    </template>
-  </va-layout>
+      <div class="trans-shell-content">
+        <main class="trans-main">
+          <div
+            v-if="!bootstrapped"
+            class="trans-card trans-bootstrap-placeholder"
+            aria-busy="true"
+          >
+            <va-inner-loading loading color="primary" style="width: 100%; min-height: calc(100vh - 96px);" />
+          </div>
+
+          <FileWorkspace
+            v-else-if="activeView === 'files'"
+            ref="workspaceRef"
+            :folders="folders"
+            :selected-folder-id="selectedFolderId"
+            :selected-subfolder-id="selectedSubfolderId"
+            @select-subfolder="selectSubfolder"
+            @upload-entries="handleUploadEntries"
+            @refresh-folders="refreshFolders"
+            @notify="notify"
+          />
+
+          <AdminConsole
+            v-else-if="user?.role === 'super_admin'"
+            :active-tab="activeView"
+            :folders="folders"
+            @refresh-folders="refreshFolders"
+            @refresh-storage="onAdminStorageRefreshed"
+            @refresh-locks="lockedCount = $event"
+            @notify="notify"
+          />
+        </main>
+      </div>
+    </div>
+  </div>
 
   <LoginModal
     v-model="authModalOpen"
@@ -73,7 +94,8 @@ import SidebarNav from './components/SidebarNav.vue'
 import FileWorkspace from './components/FileWorkspace.vue'
 import LoginModal from './components/LoginModal.vue'
 
-const AdminConsole = defineAsyncComponent(() => import('./components/AdminConsole.vue'))
+const loadAdminConsole = () => import('./components/AdminConsole.vue')
+const AdminConsole = defineAsyncComponent(loadAdminConsole)
 
 const { applyPreset } = useColors()
 const { init: initToast, closeAll: closeAllToasts } = useToast()
@@ -134,7 +156,11 @@ function buildUrlForState(view: ActiveView, folderId: number | null, subfolderId
 }
 
 const initialRoute = parseRouteFromUrl()
+if (ADMIN_VIEWS.has(initialRoute.view)) {
+  void loadAdminConsole()
+}
 
+const bootstrapped = ref(false)
 const user = ref<UserInfo | null>(null)
 const folders = ref<FolderView[]>([])
 const selectedFolderId = ref<number | null>(initialRoute.folderId)
@@ -244,9 +270,9 @@ function selectAdmin(view: 'admin-users' | 'admin-folders' | 'admin-storage' | '
   if (isMobile.value) sidebarOpen.value = false
 }
 
-async function refreshFolders() {
+async function refreshFolders(prefetched?: FolderView[]) {
   try {
-    folders.value = await api.listFolders()
+    folders.value = prefetched ?? (await api.listFolders())
     if (folders.value.length === 0) {
       selectedFolderId.value = null
       selectedSubfolderId.value = null
@@ -281,20 +307,32 @@ async function refreshAdminStorage() {
 
 async function bootstrap() {
   try {
-    const me = await api.me()
-    user.value = me.authenticated ? me.user : null
-  } catch {
-    user.value = null
+    const adminPreloadPromise = ADMIN_VIEWS.has(activeView.value)
+      ? loadAdminConsole().catch(() => undefined)
+      : Promise.resolve()
+    const [meRes, foldersRes] = await Promise.allSettled([api.me(), api.listFolders()])
+    await adminPreloadPromise
+    if (meRes.status === 'fulfilled') {
+      user.value = meRes.value.authenticated ? meRes.value.user : null
+    } else {
+      user.value = null
+    }
+    if (activeView.value !== 'files' && user.value?.role !== 'super_admin') {
+      activeView.value = 'files'
+      selectedFolderId.value = null
+      syncUrl(true)
+    }
+    if (foldersRes.status === 'fulfilled') {
+      await refreshFolders(foldersRes.value)
+    } else {
+      await refreshFolders()
+    }
+  } finally {
+    bootstrapped.value = true
   }
-  if (activeView.value !== 'files' && user.value?.role !== 'super_admin') {
-    activeView.value = 'files'
-    selectedFolderId.value = null
-    syncUrl(true)
-  }
-  await refreshFolders()
-  await refreshAdminStorage()
+  void refreshAdminStorage()
   if (user.value) {
-    await syncActiveFromServer()
+    void syncActiveFromServer()
   }
 }
 
@@ -357,3 +395,60 @@ onBeforeUnmount(() => {
   window.removeEventListener('popstate', onPopState)
 })
 </script>
+
+<style scoped>
+.trans-shell {
+  min-height: 100vh;
+}
+.trans-shell-top {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 56px;
+  z-index: 90;
+}
+.trans-shell-body {
+  padding-top: 56px;
+  min-height: 100vh;
+  box-sizing: border-box;
+  display: flex;
+}
+.trans-shell-body--with-sidebar {
+  padding-left: 250px;
+}
+.trans-shell-sidebar {
+  position: fixed;
+  top: 56px;
+  left: 0;
+  bottom: 0;
+  width: 250px;
+  z-index: 80;
+}
+.trans-shell-sidebar--mobile {
+  z-index: 95;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.2);
+}
+.trans-shell-backdrop {
+  position: fixed;
+  inset: 56px 0 0 0;
+  background: rgba(0, 0, 0, 0.35);
+  z-index: 94;
+}
+.trans-shell-content {
+  flex: 1;
+  min-width: 0;
+  width: 100%;
+}
+.trans-main {
+  width: 100%;
+  max-width: 1440px;
+  margin: 0 auto;
+  padding: 18px 20px;
+  box-sizing: border-box;
+}
+.trans-bootstrap-placeholder {
+  width: 100%;
+  min-height: calc(100vh - 96px);
+}
+</style>

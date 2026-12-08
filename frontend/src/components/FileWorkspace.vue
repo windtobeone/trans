@@ -174,7 +174,7 @@
     </va-card>
 
     <!-- Netdisk-style File List Card -->
-    <va-card class="trans-card" style="padding: 8px 16px 16px; flex: 1; overflow-x: auto;">
+    <va-card class="trans-card trans-file-list-card">
       <!-- Permanent fixed-height breadcrumb bar directly above table header (zero layout shift) -->
       <div class="trans-breadcrumbs">
         <template v-if="isCrossFolderSearch || hasSearchQuery">
@@ -210,19 +210,22 @@
         <span v-else class="trans-crumb-btn trans-crumb-btn--active">暂无目录</span>
       </div>
 
-      <va-data-table
-        v-model="tableSelection"
-        :items="tableItems"
-        :columns="columns"
-        :loading="loading"
-        :animated="false"
-        :row-bind="rowBind"
-        selectable
-        select-mode="multiple"
-        items-track-by="id"
-        no-data-html="<div style='padding:36px;color:var(--trans-text-secondary);'>暂无符合条件的文件</div>"
-        @row:contextmenu="onRowContextMenu"
-      >
+      <div class="trans-file-table-wrap">
+        <va-data-table
+          v-model="tableSelection"
+          :items="tableItems"
+          :columns="columns"
+          :loading="loading"
+          :animated="false"
+          :row-bind="rowBind"
+          selectable
+          select-mode="multiple"
+          items-track-by="id"
+          :no-data-html="''"
+          @row:click="onRowClick"
+          @row:dblclick="onRowDblClick"
+          @row:contextmenu="onRowContextMenu"
+        >
         <!-- Header Slots: Column Sorting & Selection Summary -->
         <template #header(original_name)>
           <div class="trans-th-slot">
@@ -269,11 +272,7 @@
         <!-- File / Subfolder Name + Inline Hover Actions -->
         <template #cell(original_name)="{ rowData }">
           <div class="trans-name-cell">
-            <div
-              class="trans-name-main"
-              :style="rowData.row_kind === 'subfolder' ? { cursor: 'pointer' } : undefined"
-              @click="rowData.row_kind === 'subfolder' && enterSubfolder(rowData.subfolder)"
-            >
+            <div class="trans-name-main">
               <UploadCloud
                 v-if="rowData.row_kind === 'upload'"
                 :size="17"
@@ -626,10 +625,50 @@
         </template>
       </va-data-table>
 
+      <div v-if="filesLoaded && !loading && tableItems.length === 0" class="trans-empty-state">
+        <svg
+          class="trans-empty-illustration"
+          viewBox="0 0 160 120"
+          fill="none"
+          xmlns="http://www.w3.org/2000/svg"
+          aria-hidden="true"
+        >
+          <defs>
+            <linearGradient id="transEmptyCloud" x1="20" y1="18" x2="128" y2="92" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stop-color="#dfe6f0" stop-opacity="0.72" />
+              <stop offset="100%" stop-color="#cbd5e1" stop-opacity="0.38" />
+            </linearGradient>
+            <linearGradient id="transEmptyFolderBack" x1="72" y1="42" x2="132" y2="96" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stop-color="#cbd5e1" stop-opacity="0.85" />
+              <stop offset="100%" stop-color="#94a3b8" stop-opacity="0.48" />
+            </linearGradient>
+            <linearGradient id="transEmptyFolderFront" x1="74" y1="58" x2="140" y2="98" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stop-color="#f1f5f9" stop-opacity="0.96" />
+              <stop offset="100%" stop-color="#e2e8f0" stop-opacity="0.78" />
+            </linearGradient>
+          </defs>
+          <ellipse cx="80" cy="103" rx="46" ry="5" fill="#94a3b8" fill-opacity="0.12" />
+          <path
+            d="M46 84h49c13.8 0 25-10.7 25-24 0-12.1-9.2-22.2-21.3-23.7C94.7 23.7 82.6 15 68 15c-16.8 0-30.6 12.6-32.7 28.9C24.8 46.2 17 55.3 17 66c0 9.9 8.1 18 18 18h11Z"
+            fill="url(#transEmptyCloud)"
+          />
+          <path
+            d="M72 47a5 5 0 0 1 5-5h17.4a5 5 0 0 1 3.7 1.7l2.9 3.3h23a5 5 0 0 1 5 5v36a5 5 0 0 1-5 5H77a5 5 0 0 1-5-5V47Z"
+            fill="url(#transEmptyFolderBack)"
+          />
+          <path
+            d="M74.4 61.2A4 4 0 0 1 78.3 58h53.2a4 4 0 0 1 3.9 4.8l-5.6 26.8A4 4 0 0 1 125.9 93H77a5 5 0 0 1-4.9-5.9l2.3-25.9Z"
+            fill="url(#transEmptyFolderFront)"
+          />
+        </svg>
+        <p class="trans-empty-text">
+          {{ emptyStateText }}
+        </p>
+      </div>
+      </div>
+
       <!-- Pagination -->
-      <div
-        style="display: flex; justify-content: space-between; align-items: center; margin-top: 14px; min-height: 36px; flex-wrap: wrap; gap: 10px;"
-      >
+      <div class="trans-file-footer">
         <template v-if="total > 0">
           <div class="tabular-nums" style="font-size: 13px; color: var(--trans-text-secondary);">
             共 {{ total }} 个文件 · 第 {{ page }} / {{ totalPages }} 页
@@ -649,6 +688,9 @@
             />
           </div>
         </template>
+        <div v-else-if="filesLoaded" class="tabular-nums" style="font-size: 13px; color: var(--trans-text-secondary);">
+          {{ subfolders.length > 0 ? `共 ${subfolders.length} 个文件夹 · 0 个文件` : '共 0 个文件' }}
+        </div>
       </div>
     </va-card>
 
@@ -1154,6 +1196,7 @@ const total = ref(0)
 const page = ref(1)
 const pageSize = ref(20)
 const loading = ref(false)
+const filesLoaded = ref(false)
 const searchQuery = ref('')
 const searchScope = ref<'folder' | 'all'>('folder')
 const timePreset = ref<'all' | 'today' | '7d' | '30d' | 'custom'>('all')
@@ -1710,6 +1753,15 @@ const uploadLocationLabel = computed(() => {
 
 const canUploadTarget = computed(() => uploadTargetFolder.value !== null)
 
+const emptyStateText = computed(() => {
+  if (hasSearchQuery.value || timePreset.value !== 'all') {
+    return '未找到符合筛选条件的文件'
+  }
+  return canUploadTarget.value
+    ? '当前列表为空，上传你的第一个文件吧'
+    : '当前目录暂无文件'
+})
+
 const canBatchDelete = computed(() => {
   if (totalSelectedCount.value === 0) return false
   const filesOk = selectedFiles.value.every((f) => f.can_delete)
@@ -1725,8 +1777,38 @@ const displayBreadcrumbs = computed<BreadcrumbItem[]>(() => {
   return []
 })
 
+function isInteractiveRowTarget(target: EventTarget | null): boolean {
+  const el = target as HTMLElement | null
+  return Boolean(
+    el?.closest(
+      'button, a, input, label, select, textarea, .va-checkbox, .va-dropdown, .trans-row-actions, .trans-upload-actions',
+    ),
+  )
+}
+
+function onRowClick(payload: { event: MouseEvent; item: Record<string, any> }) {
+  const { event, item } = payload
+  if (item.row_kind === 'upload') return
+  if (isInteractiveRowTarget(event.target)) return
+  const id = String(item.id)
+  if (selectedIdSet.value.has(id)) {
+    selectedIds.value = selectedIds.value.filter((x) => x !== id)
+  } else {
+    selectedIds.value = [...selectedIds.value, id]
+  }
+}
+
+function onRowDblClick(payload: { event: MouseEvent; item: Record<string, any> }) {
+  const { event, item } = payload
+  if (isInteractiveRowTarget(event.target)) return
+  if (item.row_kind === 'subfolder' && item.subfolder) {
+    enterSubfolder(item.subfolder as SubfolderView)
+  }
+}
+
 function enterSubfolder(sub: SubfolderView) {
   if (sub.id === props.selectedSubfolderId) return
+  selectedIds.value = []
   const base = displayBreadcrumbs.value.length > 0
     ? [...displayBreadcrumbs.value]
     : currentFolder.value
@@ -1828,6 +1910,7 @@ async function loadFiles(targetPage = page.value, silent = false) {
     if (!silent) {
       loading.value = false
     }
+    filesLoaded.value = true
   }
 }
 
@@ -2272,6 +2355,15 @@ defineExpose({ loadFiles })
   transition: opacity 0.12s ease;
 }
 
+:deep(.va-data-table__table-tr:has(.no-data)) {
+  display: none;
+}
+
+:deep(.trans-file-row) {
+  cursor: pointer;
+  user-select: none;
+}
+
 :deep(.trans-file-row:hover) {
   background-color: var(--trans-sidebar-hover);
 }
@@ -2536,6 +2628,61 @@ defineExpose({ loadFiles })
 .trans-crumb-divider {
   color: var(--trans-border);
   font-size: 12px;
+}
+
+.trans-file-list-card {
+  padding: 8px 16px 14px;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+}
+
+.trans-file-table-wrap {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  overflow-x: auto;
+}
+
+.trans-empty-state {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 48px 24px 64px;
+  min-height: 280px;
+  user-select: none;
+}
+
+.trans-empty-illustration {
+  width: 156px;
+  height: 116px;
+  display: block;
+}
+
+:global([data-theme='dark']) .trans-empty-illustration {
+  opacity: 0.45;
+}
+
+.trans-empty-text {
+  margin: 0;
+  font-size: 14px;
+  color: var(--trans-text-secondary);
+  text-align: center;
+}
+
+.trans-file-footer {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  min-height: 36px;
+  margin-top: auto;
+  padding-top: 12px;
+  border-top: 1px solid var(--trans-border);
+  flex-wrap: wrap;
+  gap: 10px;
 }
 </style>
 
